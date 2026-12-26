@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
+from pathlib import Path
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -22,7 +21,7 @@ from app.api import reports, reviews, uploads
 from app.config import Settings, get_settings
 from app.database import get_engine, init_db
 from app.logging_config import configure_logging, log_pipeline_event
-from app.models import Job, JobStatus
+from app.models import Cell, Job, JobStatus
 from app.pipeline import excel_writer, gemini_reader, preprocess, second_pass, validator
 from app.schemas import ErrorResponse, HealthResponse
 from app.services.gemini_client import GeminiClient
@@ -44,28 +43,6 @@ def _json_error(
         request_id=request_id,
     )
     return JSONResponse(status_code=status_code, content=payload.model_dump())
-
-
-def _load_rules_for_job(settings: Settings, template_name: str, rules_path: Path | None) -> dict[str, Any]:
-    """Load rules JSON from an uploaded override, template file, default file, or empty dict."""
-    candidates: list[Path] = []
-    if rules_path is not None:
-        candidates.append(rules_path)
-    candidates.append(settings.rules_dir / f"{template_name}.json")
-    candidates.append(settings.rules_dir / "default.json")
-
-    for candidate in candidates:
-        if candidate.is_file():
-            try:
-                data = json.loads(candidate.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-            except (OSError, json.JSONDecodeError) as exc:
-                logger.warning(
-                    f"Failed to parse rules file {candidate}: {exc}",
-                    extra={"stage": "pipeline", "event": "rules_load_warning"},
-                )
-    return {}
 
 
 def _set_job_status(session: Session, job: Job, new_status: JobStatus, *, error: str | None = None) -> None:
@@ -101,9 +78,14 @@ def run_job_pipeline(
 
         try:
             _set_job_status(session, job, JobStatus.PROCESSING, error=None)
-            rules = _load_rules_for_job(settings, job.template_name, rules_path)
+            rules = validator.load_rules_for_job(
+                job,
+                rules_path=rules_path,
+                rules_dir=settings.rules_dir,
+                upload_rules_dir=settings.upload_dir / "rules",
+            )
 
-            # Stage 1: Preprocess (creates uploads/cleaned/<job_id>/page_N.png & updates job)
+            # Stage 1: Preprocess
             cleaned_dir = settings.upload_dir / "cleaned" / job.id
             log_pipeline_event(logger, "pipeline", "stage_enter", job_id=job_id, target_stage="preprocess")
             cleaned_pages = preprocess.preprocess_document(
@@ -114,50 +96,47 @@ def run_job_pipeline(
             )
             session.refresh(job)
 
-            # Stage 2: Gemini extraction (stub until implemented)
+            # Stage 2: Gemini extraction
             log_pipeline_event(logger, "pipeline", "stage_enter", job_id=job_id, target_stage="gemini_reader")
-            extracted = gemini_reader.extract_inspection_data(
+            gemini_reader.extract_inspection_data(
                 cleaned_pages,
                 job.template_name,
                 rules,
                 gemini_client,
+                job=job,
+                session=session,
                 job_id=job.id,
             )
 
-            # Stage 3: Rule validation (stub until implemented)
+            # Stage 3: Rule validation
             log_pipeline_event(logger, "pipeline", "stage_enter", job_id=job_id, target_stage="validator")
-            validated_fields, flagged_fields = validator.validate_extracted_data(
-                extracted,
-                rules,
-                job_id=job.id,
-            )
+            counts = validator.validate(job, rules=rules, session=session)
 
-            # Stage 4: Second-pass verification for flagged fields (stub until implemented)
-            if flagged_fields:
+            # Stage 4: Second-pass verification for flagged cells
+            flagged_total = counts.get("low_confidence", 0) + counts.get("rule_violation", 0)
+            if flagged_total > 0:
                 log_pipeline_event(logger, "pipeline", "stage_enter", job_id=job_id, target_stage="second_pass")
-                resolved = second_pass.run_second_pass(
-                    flagged_fields,
-                    cleaned_pages,
-                    rules,
-                    gemini_client,
-                    job_id=job.id,
+                second_pass.recheck_flagged(
+                    job,
+                    gemini_client=gemini_client,
+                    session=session,
+                    crops_root=settings.upload_dir / "crops",
                 )
-            else:
-                resolved = []
 
-            # Stage 5: Excel report generation (stub until implemented)
-            output_xlsx = settings.output_dir / f"{job.id}.xlsx"
-            log_pipeline_event(logger, "pipeline", "stage_enter", job_id=job_id, target_stage="excel_writer")
-            excel_writer.write_excel_report(
-                validated_fields,
-                output_xlsx,
-                job_id=job.id,
-                sheet_type=job.template_name,
-                metadata={"source_file": job.source_file, "page_count": job.page_count},
+            # Re-evaluate remaining flagged cells after second pass.
+            from sqlmodel import select
+
+            all_cells = list(session.exec(select(Cell).where(Cell.job_id == job.id)).all())
+            remaining_flagged = sum(
+                1 for c in all_cells if c.status in second_pass.FLAGGED_STATUSES and not c.reviewed
             )
 
-            final_status = JobStatus.NEEDS_REVIEW if (flagged_fields or resolved) else JobStatus.COMPLETED
+            # Stage 5: Excel report generation
+            output_xlsx = excel_writer.build_output_path(job, output_dir=settings.output_dir)
+            log_pipeline_event(logger, "pipeline", "stage_enter", job_id=job_id, target_stage="excel_writer")
+            final_status = JobStatus.NEEDS_REVIEW if remaining_flagged > 0 else JobStatus.COMPLETED
             _set_job_status(session, job, final_status, error=None)
+            excel_writer.export_job(job, output_dir=settings.output_dir, rules=rules, session=session)
             log_pipeline_event(
                 logger,
                 "pipeline",
@@ -165,6 +144,7 @@ def run_job_pipeline(
                 job_id=job_id,
                 duration_ms=(time.monotonic() - pipeline_start) * 1000,
                 final_status=final_status.value,
+                remaining_flagged=remaining_flagged,
             )
         except Exception as exc:
             session.rollback()
@@ -186,11 +166,14 @@ def run_job_pipeline(
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure a FastAPI application instance."""
     cfg = settings or get_settings()
+    crops_dir = cfg.upload_dir / "crops"
+    crops_dir.mkdir(parents=True, exist_ok=True)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         configure_logging(cfg.log_dir, cfg.log_level)
         cfg.ensure_directories()
+        crops_dir.mkdir(parents=True, exist_ok=True)
         init_db(cfg.database_url, echo=cfg.debug)
         logger.info(
             "Application started",
@@ -335,8 +318,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             google_sheets_configured=application.state.google_sheets_service.is_configured(),
         )
 
-    # Static assets and HTML pages
+    # Static assets, cell crops, and HTML pages
     application.mount("/static", StaticFiles(directory=str(cfg.static_dir)), name="static")
+    application.mount("/crops", StaticFiles(directory=str(crops_dir)), name="crops")
 
     @application.get("/", include_in_schema=False)
     def index_page() -> FileResponse:

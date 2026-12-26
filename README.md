@@ -54,7 +54,18 @@ Open http://localhost:8000 for the upload page, http://localhost:8000/review for
 | `GET` | `/api/jobs/{id}/review` | Fields and review audit log |
 | `POST` | `/api/jobs/{id}/review` | Submit human corrections/approvals |
 | `GET` | `/api/jobs/{id}/export.xlsx` | Download generated Excel workbook |
-| `GET` | `/api/jobs/{id}/sheets` | Google Sheets export status (stub) |
+| `GET` | `/api/jobs/{id}/sheets` | Google Sheets configuration status |
+| `POST` | `/api/jobs/{id}/sheets` | Export job tabs to Google Sheets (returns URL) |
+
+## Optional: Google Sheets Credentials Setup
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/), create or select a project, and enable the **Google Sheets API**.
+2. Go to **IAM & Admin → Service Accounts**, create a service account, and create a **JSON key**.
+3. Save the key file locally (outside git, e.g., `secrets/sheets-sa.json`) and set `GOOGLE_SHEETS_CREDENTIALS_JSON` in `.env` to either the **file path** or the **raw JSON string**:
+   ```dotenv
+   GOOGLE_SHEETS_CREDENTIALS_JSON=C:/path/to/sheets-sa.json
+   ```
+4. Restart the server and click **Export to Sheets** on any job to create a spreadsheet and display its URL. If unset, `POST /api/jobs/{id}/sheets` returns HTTP `400` with a clear configuration message.
 
 ## Running Tests
 

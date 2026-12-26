@@ -50,6 +50,7 @@ class CellRead(BaseModel):
     reviewed: bool
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[datetime] = None
+    crop_url: Optional[str] = None
 
 
 class JobSummary(BaseModel):
@@ -91,6 +92,28 @@ class JobDetail(JobSummary):
     cells: list[CellRead] = Field(default_factory=list)
 
 
+class CellReviewRequest(BaseModel):
+    """Payload for `POST /api/reviews/{cell_id}`."""
+
+    confirmed_value: Optional[str] = None
+    reviewer: str = Field(default="operator", min_length=1, max_length=128)
+
+
+class CellReviewResponse(BaseModel):
+    """Response returned after confirming or correcting a single cell."""
+
+    cell: CellRead
+    job: JobSummary
+    remaining_flagged: int
+    excel_generated: bool
+
+
+class ConfirmAllRequest(BaseModel):
+    """Payload for `POST /api/jobs/{job_id}/confirm-all`."""
+
+    reviewer: str = Field(default="operator", min_length=1, max_length=128)
+
+
 class ReviewItemUpdate(BaseModel):
     """Single cell confirmation or correction submitted by a reviewer."""
 
@@ -99,7 +122,7 @@ class ReviewItemUpdate(BaseModel):
 
 
 class ReviewSubmission(BaseModel):
-    """Payload for submitting human review updates on a job."""
+    """Payload for submitting bulk human review updates on a job."""
 
     reviewer: str = Field(default="operator", min_length=1, max_length=128)
     mark_completed: bool = False
@@ -120,11 +143,13 @@ class AuditLogRead(BaseModel):
 
 
 class JobReviewResponse(BaseModel):
-    """Combined job review payload including cells and audit log entries."""
+    """Combined job review payload including flagged cells, crop URLs, and audit logs."""
 
     job: JobSummary
     cells: list[CellRead]
     flagged_count: int
+    reviewed_count: int = 0
+    total_flagged: int = 0
     audit_logs: list[AuditLogRead]
 
 

@@ -1,15 +1,21 @@
 """Single Gemini API wrapper using `google-genai` with retry and rate-limit handling.
 
 All pipeline stages should invoke Gemini exclusively through `GeminiClient`
-so model selection, spacing, retries, and structured logging remain consistent.
+so model selection, 60s timeout, spacing, retries, JSON parsing, and
+structured logging (model, latency, token usage) remain consistent.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import mimetypes
+import os
 import random
+import re
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from app.config import Settings
@@ -20,6 +26,10 @@ logger = logging.getLogger("inspection.services.gemini")
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 _RETRYABLE_KEYWORDS = (
     "429",
+    "500",
+    "502",
+    "503",
+    "504",
     "rate limit",
     "resource_exhausted",
     "quota",
@@ -30,29 +40,80 @@ _RETRYABLE_KEYWORDS = (
     "internal error",
     "deadline exceeded",
 )
+_MARKDOWN_FENCE_RE = re.compile(r"^\s*```(?:json|JSON)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
+_JSON_RETRY_SUFFIX = "\n\nReturn ONLY valid JSON."
 
 
-class GeminiClientError(RuntimeError):
-    """Raised when a Gemini API call fails after exhausting retries."""
+class GeminiError(RuntimeError):
+    """Raised when a Gemini API call or JSON parse fails."""
 
 
-class GeminiNotConfiguredError(GeminiClientError):
+# Backward-compatible alias for earlier imports.
+GeminiClientError = GeminiError
+
+
+class GeminiNotConfiguredError(GeminiError):
     """Raised when `GEMINI_API_KEY` is not configured."""
+
+
+def strip_markdown_fences(text: str) -> str:
+    """Strip surrounding markdown code fences (e.g. ```json ... ```) from text."""
+    cleaned = text.strip()
+    match = _MARKDOWN_FENCE_RE.match(cleaned)
+    if match:
+        return match.group(1).strip()
+    # Handle fences embedded after a brief preamble.
+    if "```" in cleaned:
+        parts = re.findall(r"```(?:json|JSON)?\s*\n?(.*?)\n?\s*```", cleaned, flags=re.DOTALL)
+        if parts:
+            return parts[0].strip()
+    return cleaned
+
+
+def _extract_token_usage(response: Any) -> dict[str, int]:
+    usage = getattr(response, "usage_metadata", None)
+    if usage is None:
+        return {}
+    metrics: dict[str, int] = {}
+    for attr, key in (
+        ("prompt_token_count", "prompt_tokens"),
+        ("candidates_token_count", "output_tokens"),
+        ("total_token_count", "total_tokens"),
+    ):
+        value = getattr(usage, attr, None)
+        if isinstance(value, int):
+            metrics[key] = value
+    return metrics
+
+
+def _detect_image_mime_type(path: Path) -> str:
+    mime, _ = mimetypes.guess_type(path.name)
+    if mime and mime.startswith("image/"):
+        return mime
+    suffix = path.suffix.lower()
+    if suffix in {".jpg", ".jpeg"}:
+        return "image/jpeg"
+    if suffix == ".webp":
+        return "image/webp"
+    return "image/png"
 
 
 class GeminiClient:
     """Thread-safe wrapper around the `google-genai` client.
 
     Features:
+    - Reads `GEMINI_API_KEY` from the environment if not passed explicitly.
     - Lazily instantiates `google.genai.Client` so the web app boots without an API key.
-    - Enforces minimum inter-request spacing to respect rate limits.
-    - Retries transient 429/5xx/timeout errors with exponential backoff and jitter.
-    - Emits structured logs for every request attempt and outcome.
+    - Enforces a 60s timeout per call and minimum inter-request spacing.
+    - Retries transient 429/5xx/timeout errors with exponential backoff (3 retries).
+    - Logs every call with model, latency, and token usage when available.
+    - Provides `generate_json(prompt, image_path) -> dict` with markdown fence stripping
+      and a single strict-JSON retry.
     """
 
     def __init__(
         self,
-        api_key: str,
+        api_key: str | None = None,
         model: str = "gemini-2.5-flash-lite",
         *,
         max_retries: int = 3,
@@ -60,7 +121,8 @@ class GeminiClient:
         min_interval_seconds: float = 0.2,
         timeout_seconds: float = 60.0,
     ) -> None:
-        self.api_key = api_key.strip()
+        resolved_key = os.getenv("GEMINI_API_KEY", "") if api_key is None else api_key
+        self.api_key = resolved_key.strip()
         self.model = model
         self.max_retries = max(0, max_retries)
         self.retry_base_seconds = max(0.05, retry_base_seconds)
@@ -135,22 +197,7 @@ class GeminiClient:
         job_id: int | str | None = None,
         stage: str = "gemini_client",
     ) -> Any:
-        """Send a `generate_content` request with rate-limit spacing and retries.
-
-        Args:
-            contents: Text prompt, multimodal parts, or list accepted by `google-genai`.
-            config: Optional `google.genai.types.GenerateContentConfig` or dict.
-            model: Optional model override; defaults to `self.model` (`gemini-2.5-flash-lite`).
-            job_id: Optional job identifier for structured log correlation.
-            stage: Pipeline stage label attached to structured logs.
-
-        Returns:
-            The raw response object returned by `google-genai`.
-
-        Raises:
-            GeminiNotConfiguredError: If `GEMINI_API_KEY` is missing.
-            GeminiClientError: If the request fails permanently or exhausts retries.
-        """
+        """Send a `generate_content` request with rate-limit spacing and retries."""
         client = self._get_client()
         target_model = model or self.model
         last_exc: Exception | None = None
@@ -172,6 +219,7 @@ class GeminiClient:
                     kwargs["config"] = config
                 response = client.models.generate_content(**kwargs)
                 duration_ms = (time.monotonic() - start) * 1000
+                token_usage = _extract_token_usage(response)
                 log_pipeline_event(
                     logger,
                     stage,
@@ -180,6 +228,7 @@ class GeminiClient:
                     duration_ms=duration_ms,
                     model=target_model,
                     attempt=attempt + 1,
+                    **token_usage,
                 )
                 return response
             except GeminiNotConfiguredError:
@@ -203,4 +252,69 @@ class GeminiClient:
                     break
                 time.sleep(self._backoff_delay(attempt))
 
-        raise GeminiClientError(f"Gemini request failed for model '{target_model}': {last_exc}") from last_exc
+        raise GeminiError(f"Gemini request failed for model '{target_model}': {last_exc}") from last_exc
+
+    def generate_json(
+        self,
+        prompt: str,
+        image_path: str | Path,
+        *,
+        model: str | None = None,
+        job_id: int | str | None = None,
+        stage: str = "gemini_client",
+    ) -> dict[str, Any]:
+        """Send an image + prompt to Gemini and parse a JSON object response.
+
+        Strips markdown fences before parsing. If JSON parsing fails, retries once
+        with ``"Return ONLY valid JSON."`` appended to the prompt, then raises
+        `GeminiError` with a clear message.
+        """
+        img_path = Path(image_path)
+        if not img_path.is_file():
+            raise FileNotFoundError(f"Image file not found: {img_path}")
+
+        image_bytes = img_path.read_bytes()
+        mime_type = _detect_image_mime_type(img_path)
+
+        from google.genai import types
+
+        image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+        config = types.GenerateContentConfig(response_mime_type="application/json")
+
+        last_error: str = ""
+        prompts = (prompt, f"{prompt}{_JSON_RETRY_SUFFIX}")
+        for json_attempt, active_prompt in enumerate(prompts, start=1):
+            response = self.generate_content(
+                [active_prompt, image_part],
+                config=config,
+                model=model,
+                job_id=job_id,
+                stage=stage,
+            )
+            raw_text = getattr(response, "text", None)
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                last_error = "Gemini returned an empty response body."
+            else:
+                cleaned = strip_markdown_fences(raw_text)
+                try:
+                    parsed = json.loads(cleaned)
+                except json.JSONDecodeError as exc:
+                    snippet = cleaned[:200].replace("\n", " ")
+                    last_error = f"Invalid JSON ({exc.msg} at col {exc.colno}): {snippet!r}"
+                else:
+                    if isinstance(parsed, dict):
+                        return parsed
+                    last_error = f"Expected a JSON object, got {type(parsed).__name__}."
+
+            log_pipeline_event(
+                logger,
+                stage,
+                "gemini_json_parse_retry" if json_attempt == 1 else "gemini_json_parse_failed",
+                job_id=job_id,
+                level=logging.WARNING if json_attempt == 1 else logging.ERROR,
+                model=model or self.model,
+                json_attempt=json_attempt,
+                error=last_error,
+            )
+
+        raise GeminiError(f"Gemini did not return valid JSON after retry: {last_error}")

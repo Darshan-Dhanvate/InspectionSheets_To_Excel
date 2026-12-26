@@ -1,113 +1,229 @@
 (() => {
   const lookupForm = document.getElementById("job-lookup-form");
   const jobIdInput = document.getElementById("job-id-input");
-  const flaggedOnlyInput = document.getElementById("flagged-only");
+  const reviewerInput = document.getElementById("reviewer-name");
   const feedback = document.getElementById("review-feedback");
-  const summaryCard = document.getElementById("job-summary-card");
-  const historyCard = document.getElementById("review-history-card");
+
+  const workspace = document.getElementById("review-workspace");
   const jobTitle = document.getElementById("job-title");
   const jobMeta = document.getElementById("job-meta");
-  const fieldsBody = document.getElementById("fields-body");
+  const progressCounter = document.getElementById("progress-counter");
+  const progressBar = document.getElementById("review-progress-bar");
+  const headerXlsxLink = document.getElementById("header-xlsx-link");
+  const exportSheetsBtn = document.getElementById("export-sheets-btn");
+  const bannerSheetsBtn = document.getElementById("banner-sheets-btn");
+  const sheetsResult = document.getElementById("sheets-result");
+  const confirmAllBtn = document.getElementById("confirm-all-btn");
+
+  const cellCard = document.getElementById("cell-card");
+  const cellCrop = document.getElementById("cell-crop");
+  const cropFallback = document.getElementById("crop-fallback");
+  const cellLocation = document.getElementById("cell-location");
+  const cellStatusBadge = document.getElementById("cell-status-badge");
+  const aiValue = document.getElementById("ai-value");
+  const secondPassValue = document.getElementById("second-pass-value");
+  const cellConfidence = document.getElementById("cell-confidence");
+  const cellRawText = document.getElementById("cell-raw-text");
+
+  const confirmForm = document.getElementById("confirm-cell-form");
+  const confirmedInput = document.getElementById("confirmed-input");
+  const confirmBtn = document.getElementById("confirm-btn");
+  const prevBtn = document.getElementById("prev-btn");
+  const nextBtn = document.getElementById("next-btn");
+
+  const completedBanner = document.getElementById("completed-banner");
+  const completedMessage = document.getElementById("completed-message");
+  const downloadXlsxLink = document.getElementById("download-xlsx-link");
+
+  const historyCard = document.getElementById("review-history-card");
   const historyList = document.getElementById("history-list");
-  const submitForm = document.getElementById("review-submit-form");
+
+  const savedReviewer = localStorage.getItem("inspection_reviewer");
+  if (savedReviewer) reviewerInput.value = savedReviewer;
+  reviewerInput.addEventListener("change", () => {
+    localStorage.setItem("inspection_reviewer", reviewerInput.value.trim() || "operator");
+  });
 
   let activeJobId = null;
-  let activeCells = [];
+  let flaggedCells = [];
+  let currentIndex = 0;
+  let totalFlagged = 0;
+  let reviewedCount = 0;
 
   function setFeedback(message, isError = false) {
     feedback.textContent = message;
     feedback.className = isError ? "feedback error" : "feedback success";
   }
 
-  function td(text, className = "") {
-    const cell = document.createElement("td");
-    cell.textContent = text;
-    if (className) cell.className = className;
-    return cell;
+  function renderAuditLogs(logs) {
+    historyList.textContent = "";
+    if (!logs || logs.length === 0) {
+      const li = document.createElement("li");
+      li.className = "muted";
+      li.textContent = "No audit log entries yet.";
+      historyList.appendChild(li);
+      return;
+    }
+    for (const entry of logs) {
+      const li = document.createElement("li");
+      const when = new Date(entry.created_at).toLocaleString();
+      const target = entry.cell_id ? `cell ${entry.cell_id.slice(0, 8)}` : "job";
+      li.textContent = `[${when}] ${entry.action} (${target}) · ${entry.detail}`;
+      historyList.appendChild(li);
+    }
   }
 
-  function renderReview(data) {
-    activeJobId = data.job.id;
-    activeCells = data.cells || [];
+  function updateProgress() {
+    if (totalFlagged === 0) {
+      progressCounter.textContent = "0 flagged";
+      progressBar.style.width = "100%";
+      return;
+    }
+    if (flaggedCells.length === 0) {
+      progressCounter.textContent = `${totalFlagged} of ${totalFlagged} flagged reviewed`;
+      progressBar.style.width = "100%";
+      return;
+    }
+    const position = Math.min(totalFlagged, reviewedCount + currentIndex + 1);
+    progressCounter.textContent = `${position} of ${totalFlagged} flagged`;
+    const pct = Math.round((reviewedCount / totalFlagged) * 100);
+    progressBar.style.width = `${pct}%`;
+  }
 
-    summaryCard.classList.remove("hidden");
+  function renderCurrentCell() {
+    updateProgress();
+
+    if (flaggedCells.length === 0) {
+      cellCard.classList.add("hidden");
+      confirmAllBtn.disabled = true;
+      completedBanner.classList.remove("hidden");
+      downloadXlsxLink.href = `/api/jobs/${encodeURIComponent(activeJobId)}/export.xlsx`;
+      return;
+    }
+
+    completedBanner.classList.add("hidden");
+    cellCard.classList.remove("hidden");
+    confirmAllBtn.disabled = false;
+
+    if (currentIndex < 0) currentIndex = 0;
+    if (currentIndex >= flaggedCells.length) currentIndex = flaggedCells.length - 1;
+
+    const cell = flaggedCells[currentIndex];
+    cellLocation.textContent = `Page ${cell.page} · Row ${cell.row_index}, Col ${cell.col_index}`;
+    cellStatusBadge.textContent = cell.status;
+    cellStatusBadge.className = `badge status-${cell.status}`;
+
+    aiValue.textContent = cell.value ?? "—";
+    secondPassValue.textContent = cell.second_pass_value ?? "—";
+    cellConfidence.textContent = cell.confidence != null ? `${(cell.confidence * 100).toFixed(1)}%` : "—";
+    cellRawText.textContent = cell.raw_text ?? "—";
+
+    if (cell.crop_url) {
+      cellCrop.src = `${cell.crop_url}?v=${encodeURIComponent(cell.id)}`;
+      cellCrop.classList.remove("hidden");
+      cropFallback.classList.add("hidden");
+    } else {
+      cellCrop.removeAttribute("src");
+      cellCrop.classList.add("hidden");
+      cropFallback.classList.remove("hidden");
+    }
+
+    confirmedInput.value = cell.second_pass_value ?? cell.value ?? "";
+    prevBtn.disabled = currentIndex === 0;
+    nextBtn.disabled = currentIndex >= flaggedCells.length - 1;
+    confirmedInput.focus();
+    confirmedInput.select();
+  }
+
+  cellCrop.addEventListener("error", () => {
+    cellCrop.classList.add("hidden");
+    cropFallback.classList.remove("hidden");
+  });
+
+  function applyReviewPayload(data) {
+    activeJobId = data.job.id;
+    flaggedCells = data.cells || [];
+    reviewedCount = data.reviewed_count ?? 0;
+    totalFlagged = data.total_flagged ?? flaggedCells.length;
+
+    workspace.classList.remove("hidden");
     historyCard.classList.remove("hidden");
 
     jobTitle.textContent = `Job ${data.job.id.slice(0, 8)} — ${data.job.template_name}`;
-    jobMeta.textContent = `Status: ${data.job.status} · Pages: ${data.job.page_count} · Flagged cells: ${data.flagged_count}`;
-
-    fieldsBody.textContent = "";
-    if (activeCells.length === 0) {
-      const row = document.createElement("tr");
-      const cell = document.createElement("td");
-      cell.colSpan = 8;
-      cell.className = "muted";
-      cell.textContent = "No extracted cells recorded for this job yet.";
-      row.appendChild(cell);
-      fieldsBody.appendChild(row);
+    jobMeta.textContent = `Status: ${data.job.status} · Pages: ${data.job.page_count} · Remaining flagged: ${data.flagged_count}`;
+    const xlsxUrl = `/api/jobs/${encodeURIComponent(activeJobId)}/export.xlsx`;
+    headerXlsxLink.href = xlsxUrl;
+    downloadXlsxLink.href = xlsxUrl;
+    sheetsResult.textContent = "";
+    if (data.job.status === "completed") {
+      completedMessage.textContent = "All flagged cells have been reviewed and job status is completed.";
     } else {
-      for (const cell of activeCells) {
-        const tr = document.createElement("tr");
-        tr.appendChild(td(String(cell.page)));
-        tr.appendChild(td(`R${cell.row_index} C${cell.col_index}`));
-        tr.appendChild(td(cell.value ?? "—"));
-        tr.appendChild(td(cell.raw_text ?? "—"));
-        tr.appendChild(td(cell.second_pass_value ?? "—"));
-        tr.appendChild(td(cell.confidence != null ? `${(cell.confidence * 100).toFixed(0)}%` : "—"));
-
-        const statusCell = document.createElement("td");
-        const badge = document.createElement("span");
-        badge.className = `badge status-${cell.status}`;
-        badge.textContent = cell.status;
-        statusCell.appendChild(badge);
-        tr.appendChild(statusCell);
-
-        const editCell = document.createElement("td");
-        const input = document.createElement("input");
-        input.type = "text";
-        input.dataset.cellId = cell.id;
-        input.value = cell.confirmed_value ?? cell.value ?? "";
-        input.dataset.initialValue = input.value;
-        editCell.appendChild(input);
-        tr.appendChild(editCell);
-
-        fieldsBody.appendChild(tr);
-      }
+      completedMessage.textContent = `Current status: ${data.job.status}.`;
     }
 
-    historyList.textContent = "";
-    if (!data.audit_logs || data.audit_logs.length === 0) {
-      const li = document.createElement("li");
-      li.className = "muted";
-      li.textContent = "No audit log entries recorded yet.";
-      historyList.appendChild(li);
-    } else {
-      for (const entry of data.audit_logs) {
-        const li = document.createElement("li");
-        const when = new Date(entry.created_at).toLocaleString();
-        const target = entry.cell_id ? `cell ${entry.cell_id.slice(0, 8)}` : "job";
-        li.textContent = `[${when}] ${entry.action} (${target}) · ${entry.detail}`;
-        historyList.appendChild(li);
-      }
-    }
+    renderAuditLogs(data.audit_logs);
+    renderCurrentCell();
   }
 
   async function loadJobReview(jobId) {
-    const flagged = flaggedOnlyInput.checked ? "true" : "false";
     setFeedback(`Loading job ${jobId}…`);
     try {
-      const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/review?flagged_only=${flagged}`);
+      const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/review?flagged_only=true`);
       const data = await response.json();
       if (!response.ok) {
-        summaryCard.classList.add("hidden");
+        workspace.classList.add("hidden");
         historyCard.classList.add("hidden");
         setFeedback(data.detail || `Failed to load job ${jobId}.`, true);
         return;
       }
-      renderReview(data);
-      setFeedback(`Loaded job ${jobId}.`);
+      currentIndex = 0;
+      applyReviewPayload(data);
+      setFeedback(`Loaded job ${jobId.slice(0, 8)}.`);
     } catch {
       setFeedback("Network error while loading review data.", true);
+    }
+  }
+
+  async function confirmCurrentCell() {
+    if (!activeJobId || flaggedCells.length === 0) return;
+    const cell = flaggedCells[currentIndex];
+    const reviewer = reviewerInput.value.trim() || "operator";
+    const confirmedValue = confirmedInput.value;
+
+    confirmBtn.disabled = true;
+    try {
+      const response = await fetch(`/api/reviews/${encodeURIComponent(cell.id)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          confirmed_value: confirmedValue === "" ? null : confirmedValue,
+          reviewer,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        const detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+        setFeedback(detail || "Failed to confirm cell.", true);
+        return;
+      }
+
+      flaggedCells.splice(currentIndex, 1);
+      reviewedCount += 1;
+      if (currentIndex >= flaggedCells.length) {
+        currentIndex = Math.max(0, flaggedCells.length - 1);
+      }
+      jobMeta.textContent = `Status: ${data.job.status} · Pages: ${data.job.page_count} · Remaining flagged: ${data.remaining_flagged}`;
+      if (data.remaining_flagged === 0) {
+        setFeedback(`Job ${activeJobId.slice(0, 8)} completed!`);
+        await loadJobReview(activeJobId);
+      } else {
+        setFeedback(`Confirmed cell at R${cell.row_index} C${cell.col_index}. ${data.remaining_flagged} remaining.`);
+        renderCurrentCell();
+      }
+    } catch {
+      setFeedback("Network error while confirming cell.", true);
+    } finally {
+      confirmBtn.disabled = false;
     }
   }
 
@@ -121,44 +237,82 @@
     loadJobReview(id);
   });
 
-  submitForm.addEventListener("submit", async (event) => {
+  confirmForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!activeJobId) return;
+    confirmCurrentCell();
+  });
 
-    const updates = [];
-    for (const input of fieldsBody.querySelectorAll("input[data-cell-id]")) {
-      if (input.value !== input.dataset.initialValue) {
-        updates.push({
-          cell_id: input.dataset.cellId,
-          confirmed_value: input.value,
-        });
-      }
+  prevBtn.addEventListener("click", () => {
+    if (currentIndex > 0) {
+      currentIndex -= 1;
+      renderCurrentCell();
     }
+  });
 
-    const payload = {
-      reviewer: document.getElementById("reviewer-name").value.trim() || "operator",
-      mark_completed: document.getElementById("mark-completed").checked,
-      updates,
-    };
+  nextBtn.addEventListener("click", () => {
+    if (currentIndex < flaggedCells.length - 1) {
+      currentIndex += 1;
+      renderCurrentCell();
+    }
+  });
 
+  confirmAllBtn.addEventListener("click", async () => {
+    if (!activeJobId || flaggedCells.length === 0) return;
+    const reviewer = reviewerInput.value.trim() || "operator";
+    confirmAllBtn.disabled = true;
     try {
-      const response = await fetch(`/api/jobs/${encodeURIComponent(activeJobId)}/review`, {
+      const response = await fetch(`/api/jobs/${encodeURIComponent(activeJobId)}/confirm-all`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ reviewer }),
       });
       const data = await response.json();
       if (!response.ok) {
-        const detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
-        setFeedback(detail || "Failed to save review.", true);
+        setFeedback(data.detail || "Failed to confirm all cells.", true);
         return;
       }
-      renderReview(data);
-      setFeedback(`Saved review for job ${activeJobId}.`);
+      applyReviewPayload(data);
+      setFeedback(`All flagged cells confirmed. Job status: ${data.job.status}.`);
     } catch {
-      setFeedback("Network error while saving review.", true);
+      setFeedback("Network error during confirm all.", true);
+    } finally {
+      confirmAllBtn.disabled = flaggedCells.length === 0;
     }
   });
+
+  async function exportToSheets() {
+    if (!activeJobId) return;
+    exportSheetsBtn.disabled = true;
+    bannerSheetsBtn.disabled = true;
+    sheetsResult.textContent = "Exporting to Google Sheets…";
+    sheetsResult.className = "feedback";
+    try {
+      const response = await fetch(`/api/jobs/${encodeURIComponent(activeJobId)}/sheets`, { method: "POST" });
+      const data = await response.json();
+      if (!response.ok) {
+        sheetsResult.textContent = data.detail || `Sheets export failed (${response.status}).`;
+        sheetsResult.className = "feedback error";
+        return;
+      }
+      sheetsResult.textContent = "Google Sheet created: ";
+      sheetsResult.className = "feedback success";
+      const link = document.createElement("a");
+      link.href = data.google_sheet_url;
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = data.google_sheet_url;
+      sheetsResult.appendChild(link);
+    } catch {
+      sheetsResult.textContent = "Network error while exporting to Google Sheets.";
+      sheetsResult.className = "feedback error";
+    } finally {
+      exportSheetsBtn.disabled = false;
+      bannerSheetsBtn.disabled = false;
+    }
+  }
+
+  exportSheetsBtn.addEventListener("click", exportToSheets);
+  bannerSheetsBtn.addEventListener("click", exportToSheets);
 
   const initialId = new URLSearchParams(window.location.search).get("job_id");
   if (initialId) {

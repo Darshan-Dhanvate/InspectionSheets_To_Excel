@@ -168,17 +168,46 @@
         reviewLink.className = "review-cta";
         reviewLink.textContent = "Review";
         actionsTd.appendChild(reviewLink);
-      } else if (job.status === "completed") {
-        const xlsxLink = document.createElement("a");
-        xlsxLink.href = `/api/jobs/${encodeURIComponent(job.id)}/export.xlsx`;
-        xlsxLink.textContent = "Excel";
-        actionsTd.appendChild(xlsxLink);
       } else {
         const logLink = document.createElement("a");
         logLink.href = `/review?job_id=${encodeURIComponent(job.id)}`;
         logLink.textContent = "Details";
         actionsTd.appendChild(logLink);
       }
+
+      const xlsxLink = document.createElement("a");
+      xlsxLink.href = `/api/jobs/${encodeURIComponent(job.id)}/export.xlsx`;
+      xlsxLink.textContent = "Download Excel";
+      actionsTd.appendChild(xlsxLink);
+
+      const sheetsBtn = document.createElement("button");
+      sheetsBtn.type = "button";
+      sheetsBtn.className = "link-btn";
+      sheetsBtn.textContent = "Export to Sheets";
+      sheetsBtn.addEventListener("click", async () => {
+        sheetsBtn.disabled = true;
+        try {
+          const resp = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/sheets`, { method: "POST" });
+          const payload = await resp.json();
+          if (!resp.ok) {
+            setFeedback(payload.detail || `Sheets export failed (${resp.status}).`, true);
+            return;
+          }
+          uploadMessage.textContent = "Exported to Google Sheets: ";
+          uploadMessage.className = "feedback success";
+          const link = document.createElement("a");
+          link.href = payload.google_sheet_url;
+          link.target = "_blank";
+          link.rel = "noopener";
+          link.textContent = payload.google_sheet_url;
+          uploadMessage.appendChild(link);
+        } catch {
+          setFeedback("Network error while exporting to Google Sheets.", true);
+        } finally {
+          sheetsBtn.disabled = false;
+        }
+      });
+      actionsTd.appendChild(sheetsBtn);
       tr.appendChild(actionsTd);
 
       jobsBody.appendChild(tr);

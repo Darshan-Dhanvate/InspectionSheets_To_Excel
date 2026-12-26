@@ -20,9 +20,10 @@
 
   <main class="container">
     <section class="hero">
-      <h1>Job Review</h1>
+      <h1>Flagged Cell Review</h1>
       <p class="subtitle">
-        Inspect extracted fields, submit human corrections, and record reviewer sign-off.
+        Verify low-confidence or rule-violating cells one by one. Press <strong>Enter</strong> to
+        confirm and advance.
       </p>
     </section>
 
@@ -30,51 +31,88 @@
       <form id="job-lookup-form" class="inline-form">
         <label for="job-id-input">Job ID</label>
         <input id="job-id-input" type="text" placeholder="Job UUID" required>
-        <label class="checkbox-label">
-          <input id="flagged-only" type="checkbox">
-          Flagged only
-        </label>
+        <label for="reviewer-name">Reviewer</label>
+        <input id="reviewer-name" type="text" value="operator" maxlength="128" required>
         <button type="submit">Load Job</button>
       </form>
       <p id="review-feedback" class="feedback" role="status" aria-live="polite"></p>
     </section>
 
-    <section id="job-summary-card" class="card hidden">
-      <h2 id="job-title">Job</h2>
-      <p id="job-meta" class="muted"></p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Page</th>
-              <th>Row / Col</th>
-              <th>Value</th>
-              <th>Raw Text</th>
-              <th>Second Pass</th>
-              <th>Confidence</th>
-              <th>Status</th>
-              <th>Confirmed Value</th>
-            </tr>
-          </thead>
-          <tbody id="fields-body"></tbody>
-        </table>
+    <section id="review-workspace" class="card hidden">
+      <div class="section-header">
+        <div>
+          <h2 id="job-title">Job</h2>
+          <p id="job-meta" class="muted small-note"></p>
+        </div>
+        <div class="header-actions">
+          <span id="progress-counter" class="progress-pill">0 of 0 flagged</span>
+          <a id="header-xlsx-link" class="btn-link secondary" href="#">Download Excel</a>
+          <button type="button" id="export-sheets-btn" class="secondary">Export to Sheets</button>
+          <button type="button" id="confirm-all-btn" class="secondary">Confirm all</button>
+        </div>
+      </div>
+      <p id="sheets-result" class="feedback" role="status" aria-live="polite"></p>
+
+      <div class="progress-track review-progress-track">
+        <div id="review-progress-bar" class="progress-bar" style="width: 0%;"></div>
       </div>
 
-      <form id="review-submit-form" class="review-submit">
-        <div class="field">
-          <label for="reviewer-name">Reviewer</label>
-          <input id="reviewer-name" type="text" value="operator" required maxlength="128">
+      <div id="cell-card" class="cell-review-card">
+        <div class="crop-panel">
+          <img id="cell-crop" class="crop-image" alt="Cropped cell region">
+          <p id="crop-fallback" class="muted hidden">No crop image available for this cell.</p>
         </div>
-        <label class="checkbox-label">
-          <input id="mark-completed" type="checkbox">
-          Mark job completed
-        </label>
-        <button type="submit">Save Review</button>
-      </form>
+
+        <div class="cell-details">
+          <div class="cell-header">
+            <span id="cell-location" class="mono">Page 1 · Row 0, Col 0</span>
+            <span id="cell-status-badge" class="badge">—</span>
+          </div>
+
+          <dl class="metric-grid">
+            <div>
+              <dt>AI Value</dt>
+              <dd id="ai-value">—</dd>
+            </div>
+            <div>
+              <dt>Second-Pass Value</dt>
+              <dd id="second-pass-value">—</dd>
+            </div>
+            <div>
+              <dt>Confidence</dt>
+              <dd id="cell-confidence">—</dd>
+            </div>
+            <div>
+              <dt>Raw Text</dt>
+              <dd id="cell-raw-text">—</dd>
+            </div>
+          </dl>
+
+          <form id="confirm-cell-form" class="confirm-form">
+            <label for="confirmed-input">Confirmed value</label>
+            <input id="confirmed-input" type="text" autocomplete="off" placeholder="Enter value (leave blank for empty)">
+            <div class="review-buttons">
+              <button type="button" id="prev-btn" class="secondary">&larr; Prev</button>
+              <button type="submit" id="confirm-btn">Confirm &amp; Next (Enter)</button>
+              <button type="button" id="next-btn" class="secondary">Next &rarr;</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div id="completed-banner" class="completed-banner hidden">
+        <h3>All flagged cells reviewed</h3>
+        <p id="completed-message" class="muted">Job status is now <strong>completed</strong>.</p>
+        <div class="actions">
+          <a id="download-xlsx-link" href="#">Download Excel</a>
+          <button type="button" id="banner-sheets-btn" class="secondary">Export to Sheets</button>
+          <a href="/">Back to Upload</a>
+        </div>
+      </div>
     </section>
 
     <section id="review-history-card" class="card hidden">
-      <h2>Review Audit Log</h2>
+      <h2>Audit Log</h2>
       <ul id="history-list" class="history-list"></ul>
     </section>
   </main>
