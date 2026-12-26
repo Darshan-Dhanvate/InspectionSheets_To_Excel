@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models import FieldStatus, JobStatus
+from app.models import CellStatus, JobStatus
 
 
 class ErrorResponse(BaseModel):
@@ -31,40 +31,25 @@ class HealthResponse(BaseModel):
     google_sheets_configured: bool
 
 
-class JobPageRead(BaseModel):
-    """Read schema for an inspection page."""
+class CellRead(BaseModel):
+    """Read schema for an extracted inspection cell."""
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
-    job_id: int
-    page_number: int
-    image_path: str
-    preprocessed_path: Optional[str] = None
-    width: Optional[int] = None
-    height: Optional[int] = None
-    created_at: datetime
-
-
-class ExtractedFieldRead(BaseModel):
-    """Read schema for an extracted inspection field."""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    job_id: int
-    page_id: Optional[int] = None
+    id: str
+    job_id: str
+    page: int
     row_index: int
-    field_name: str
-    raw_value: Optional[str] = None
-    normalized_value: Optional[str] = None
-    second_pass_value: Optional[str] = None
+    col_index: int
+    value: Optional[str] = None
+    raw_text: Optional[str] = None
     confidence: Optional[float] = None
-    status: FieldStatus
-    validation_error: Optional[str] = None
-    bbox_json: Optional[str] = None
-    created_at: datetime
-    updated_at: datetime
+    status: CellStatus
+    second_pass_value: Optional[str] = None
+    confirmed_value: Optional[str] = None
+    reviewed: bool
+    reviewed_by: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
 
 
 class JobSummary(BaseModel):
@@ -72,23 +57,21 @@ class JobSummary(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
-    original_filename: str
-    content_type: str
-    file_size_bytes: int
-    sheet_type: str
-    status: JobStatus
-    page_count: int
-    output_xlsx_path: Optional[str] = None
-    google_sheet_url: Optional[str] = None
-    error_message: Optional[str] = None
+    id: str
     created_at: datetime
     updated_at: datetime
+    status: JobStatus
+    error: Optional[str] = None
+    template_name: str
+    source_file: str
+    cleaned_file: Optional[str] = None
+    page_count: int
 
 
 class JobCreateResponse(BaseModel):
     """Response returned after accepting a document upload."""
 
+    job_id: str
     job: JobSummary
     message: str
 
@@ -103,19 +86,16 @@ class JobListResponse(BaseModel):
 
 
 class JobDetail(JobSummary):
-    """Detailed representation of an inspection job including pages and fields."""
+    """Detailed representation of an inspection job including extracted cells."""
 
-    pages: list[JobPageRead] = Field(default_factory=list)
-    fields: list[ExtractedFieldRead] = Field(default_factory=list)
+    cells: list[CellRead] = Field(default_factory=list)
 
 
 class ReviewItemUpdate(BaseModel):
-    """Single field correction or approval submitted by a reviewer."""
+    """Single cell confirmation or correction submitted by a reviewer."""
 
-    field_id: int
-    corrected_value: Optional[str] = None
-    approved: bool = True
-    note: Optional[str] = Field(default=None, max_length=1000)
+    cell_id: str
+    confirmed_value: Optional[str] = None
 
 
 class ReviewSubmission(BaseModel):
@@ -123,39 +103,35 @@ class ReviewSubmission(BaseModel):
 
     reviewer: str = Field(default="operator", min_length=1, max_length=128)
     mark_completed: bool = False
-    note: Optional[str] = Field(default=None, max_length=1000)
     updates: list[ReviewItemUpdate] = Field(default_factory=list)
 
 
-class ReviewEntryRead(BaseModel):
-    """Read schema for a persisted review audit entry."""
+class AuditLogRead(BaseModel):
+    """Read schema for an immutable audit log entry."""
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
-    job_id: int
-    field_id: Optional[int] = None
-    reviewer: str
-    previous_value: Optional[str] = None
-    corrected_value: Optional[str] = None
-    approved: bool
-    note: Optional[str] = None
+    id: str
+    job_id: str
+    cell_id: Optional[str] = None
+    action: str
+    detail: str
     created_at: datetime
 
 
 class JobReviewResponse(BaseModel):
-    """Combined job review payload including fields and audit entries."""
+    """Combined job review payload including cells and audit log entries."""
 
     job: JobSummary
-    fields: list[ExtractedFieldRead]
+    cells: list[CellRead]
     flagged_count: int
-    reviews: list[ReviewEntryRead]
+    audit_logs: list[AuditLogRead]
 
 
 class SheetsExportStatusResponse(BaseModel):
     """Status payload for the optional Google Sheets export endpoint."""
 
-    job_id: int
+    job_id: str
     configured: bool
     implemented: bool
     google_sheet_url: Optional[str] = None

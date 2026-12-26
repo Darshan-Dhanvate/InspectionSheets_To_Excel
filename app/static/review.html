@@ -29,7 +29,7 @@
     <section class="card">
       <form id="job-lookup-form" class="inline-form">
         <label for="job-id-input">Job ID</label>
-        <input id="job-id-input" type="number" min="1" placeholder="e.g. 1" required>
+        <input id="job-id-input" type="text" placeholder="Job UUID" required>
         <label class="checkbox-label">
           <input id="flagged-only" type="checkbox">
           Flagged only
@@ -46,13 +46,14 @@
         <table>
           <thead>
             <tr>
-              <th>Row</th>
-              <th>Field</th>
-              <th>Raw Value</th>
+              <th>Page</th>
+              <th>Row / Col</th>
+              <th>Value</th>
+              <th>Raw Text</th>
               <th>Second Pass</th>
               <th>Confidence</th>
               <th>Status</th>
-              <th>Corrected Value</th>
+              <th>Confirmed Value</th>
             </tr>
           </thead>
           <tbody id="fields-body"></tbody>
@@ -63,10 +64,6 @@
         <div class="field">
           <label for="reviewer-name">Reviewer</label>
           <input id="reviewer-name" type="text" value="operator" required maxlength="128">
-        </div>
-        <div class="field">
-          <label for="review-note">Review note (optional)</label>
-          <input id="review-note" type="text" maxlength="1000" placeholder="Add verification comment">
         </div>
         <label class="checkbox-label">
           <input id="mark-completed" type="checkbox">

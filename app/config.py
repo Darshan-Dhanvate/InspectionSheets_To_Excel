@@ -53,7 +53,7 @@ class Settings:
     port: int = 8000
 
     # Persistence
-    database_url: str = f"sqlite:///{(PROJECT_ROOT / 'inspection_to_excel.db').as_posix()}"
+    database_url: str = f"sqlite:///{(PROJECT_ROOT / 'app' / 'data.db').as_posix()}"
 
     # Gemini AI
     gemini_api_key: str = ""
@@ -78,9 +78,9 @@ class Settings:
     log_level: str = "INFO"
 
     # Upload constraints
-    max_upload_size_mb: int = 25
+    max_upload_size_mb: int = 15
     allowed_extensions: frozenset[str] = field(
-        default_factory=lambda: frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".pdf"})
+        default_factory=lambda: frozenset({".png", ".jpg", ".jpeg", ".pdf"})
     )
 
     def ensure_directories(self) -> None:
@@ -101,7 +101,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
     if target_env.exists():
         load_dotenv(target_env, override=False)
 
-    default_db = f"sqlite:///{(PROJECT_ROOT / 'inspection_to_excel.db').as_posix()}"
+    default_db = f"sqlite:///{(PROJECT_ROOT / 'app' / 'data.db').as_posix()}"
     return Settings(
         app_name=os.getenv("APP_NAME", "inspection-to-excel"),
         app_env=os.getenv("APP_ENV", "development"),
@@ -123,7 +123,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         static_dir=PROJECT_ROOT / "app" / "static",
         log_dir=_resolve_path(os.getenv("LOG_DIR"), PROJECT_ROOT / "logs"),
         log_level=(os.getenv("LOG_LEVEL", "INFO") or "INFO").upper(),
-        max_upload_size_mb=_get_int("MAX_UPLOAD_SIZE_MB", 25),
+        max_upload_size_mb=_get_int("MAX_UPLOAD_SIZE_MB", 15),
     )
 
 

@@ -10,7 +10,7 @@ A FastAPI web application for converting scanned or photographed inspection shee
 - `app/config.py` — Environment settings loaded via `python-dotenv`.
 - `app/logging_config.py` — Structured JSON logging to console and rotating `logs/app.log`.
 - `app/database.py` — SQLModel engine (SQLite with WAL + foreign keys) and session helpers.
-- `app/models.py` — SQLModel tables (`InspectionJob`, `InspectionPage`, `ExtractedField`, `ReviewEntry`).
+- `app/models.py` — SQLModel tables (`Job`, `Cell`, `AuditLog`) with automatic audit logging hooks.
 - `app/schemas.py` — Pydantic request/response schemas.
 - `app/api/` — Upload/job (`uploads.py`), review (`reviews.py`), and export (`reports.py`) endpoints.
 - `app/pipeline/` — Stubs for `preprocess`, `gemini_reader`, `validator`, `second_pass`, and `excel_writer`.

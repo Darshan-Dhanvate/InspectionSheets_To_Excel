@@ -12,7 +12,7 @@
   const submitForm = document.getElementById("review-submit-form");
 
   let activeJobId = null;
-  let activeFields = [];
+  let activeCells = [];
 
   function setFeedback(message, isError = false) {
     feedback.textContent = message;
@@ -28,44 +28,45 @@
 
   function renderReview(data) {
     activeJobId = data.job.id;
-    activeFields = data.fields || [];
+    activeCells = data.cells || [];
 
     summaryCard.classList.remove("hidden");
     historyCard.classList.remove("hidden");
 
-    jobTitle.textContent = `Job #${data.job.id} — ${data.job.original_filename}`;
-    jobMeta.textContent = `Status: ${data.job.status} · Sheet type: ${data.job.sheet_type} · Flagged fields: ${data.flagged_count}`;
+    jobTitle.textContent = `Job ${data.job.id.slice(0, 8)} — ${data.job.template_name}`;
+    jobMeta.textContent = `Status: ${data.job.status} · Pages: ${data.job.page_count} · Flagged cells: ${data.flagged_count}`;
 
     fieldsBody.textContent = "";
-    if (activeFields.length === 0) {
+    if (activeCells.length === 0) {
       const row = document.createElement("tr");
       const cell = document.createElement("td");
-      cell.colSpan = 7;
+      cell.colSpan = 8;
       cell.className = "muted";
-      cell.textContent = "No extracted fields recorded for this job yet.";
+      cell.textContent = "No extracted cells recorded for this job yet.";
       row.appendChild(cell);
       fieldsBody.appendChild(row);
     } else {
-      for (const field of activeFields) {
+      for (const cell of activeCells) {
         const tr = document.createElement("tr");
-        tr.appendChild(td(String(field.row_index)));
-        tr.appendChild(td(field.field_name));
-        tr.appendChild(td(field.raw_value ?? "—"));
-        tr.appendChild(td(field.second_pass_value ?? "—"));
-        tr.appendChild(td(field.confidence != null ? `${(field.confidence * 100).toFixed(0)}%` : "—"));
+        tr.appendChild(td(String(cell.page)));
+        tr.appendChild(td(`R${cell.row_index} C${cell.col_index}`));
+        tr.appendChild(td(cell.value ?? "—"));
+        tr.appendChild(td(cell.raw_text ?? "—"));
+        tr.appendChild(td(cell.second_pass_value ?? "—"));
+        tr.appendChild(td(cell.confidence != null ? `${(cell.confidence * 100).toFixed(0)}%` : "—"));
 
         const statusCell = document.createElement("td");
         const badge = document.createElement("span");
-        badge.className = `badge status-${field.status}`;
-        badge.textContent = field.status;
+        badge.className = `badge status-${cell.status}`;
+        badge.textContent = cell.status;
         statusCell.appendChild(badge);
         tr.appendChild(statusCell);
 
         const editCell = document.createElement("td");
         const input = document.createElement("input");
         input.type = "text";
-        input.dataset.fieldId = String(field.id);
-        input.value = field.normalized_value ?? field.raw_value ?? "";
+        input.dataset.cellId = cell.id;
+        input.value = cell.confirmed_value ?? cell.value ?? "";
         input.dataset.initialValue = input.value;
         editCell.appendChild(input);
         tr.appendChild(editCell);
@@ -75,19 +76,17 @@
     }
 
     historyList.textContent = "";
-    if (!data.reviews || data.reviews.length === 0) {
+    if (!data.audit_logs || data.audit_logs.length === 0) {
       const li = document.createElement("li");
       li.className = "muted";
-      li.textContent = "No review actions recorded yet.";
+      li.textContent = "No audit log entries recorded yet.";
       historyList.appendChild(li);
     } else {
-      for (const entry of data.reviews) {
+      for (const entry of data.audit_logs) {
         const li = document.createElement("li");
         const when = new Date(entry.created_at).toLocaleString();
-        const change = entry.field_id
-          ? `field #${entry.field_id}: "${entry.previous_value ?? ""}" → "${entry.corrected_value ?? ""}"`
-          : "job note";
-        li.textContent = `[${when}] ${entry.reviewer} · ${change}${entry.note ? ` (${entry.note})` : ""}`;
+        const target = entry.cell_id ? `cell ${entry.cell_id.slice(0, 8)}` : "job";
+        li.textContent = `[${when}] ${entry.action} (${target}) · ${entry.detail}`;
         historyList.appendChild(li);
       }
     }
@@ -95,18 +94,18 @@
 
   async function loadJobReview(jobId) {
     const flagged = flaggedOnlyInput.checked ? "true" : "false";
-    setFeedback(`Loading job #${jobId}…`);
+    setFeedback(`Loading job ${jobId}…`);
     try {
       const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/review?flagged_only=${flagged}`);
       const data = await response.json();
       if (!response.ok) {
         summaryCard.classList.add("hidden");
         historyCard.classList.add("hidden");
-        setFeedback(data.detail || `Failed to load job #${jobId}.`, true);
+        setFeedback(data.detail || `Failed to load job ${jobId}.`, true);
         return;
       }
       renderReview(data);
-      setFeedback(`Loaded job #${jobId}.`);
+      setFeedback(`Loaded job ${jobId}.`);
     } catch {
       setFeedback("Network error while loading review data.", true);
     }
@@ -127,19 +126,17 @@
     if (!activeJobId) return;
 
     const updates = [];
-    for (const input of fieldsBody.querySelectorAll("input[data-field-id]")) {
+    for (const input of fieldsBody.querySelectorAll("input[data-cell-id]")) {
       if (input.value !== input.dataset.initialValue) {
         updates.push({
-          field_id: Number(input.dataset.fieldId),
-          corrected_value: input.value,
-          approved: true,
+          cell_id: input.dataset.cellId,
+          confirmed_value: input.value,
         });
       }
     }
 
     const payload = {
       reviewer: document.getElementById("reviewer-name").value.trim() || "operator",
-      note: document.getElementById("review-note").value.trim() || null,
       mark_completed: document.getElementById("mark-completed").checked,
       updates,
     };
@@ -157,8 +154,7 @@
         return;
       }
       renderReview(data);
-      document.getElementById("review-note").value = "";
-      setFeedback(`Saved review for job #${activeJobId}.`);
+      setFeedback(`Saved review for job ${activeJobId}.`);
     } catch {
       setFeedback("Network error while saving review.", true);
     }
