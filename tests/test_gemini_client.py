@@ -45,7 +45,7 @@ def test_reads_api_key_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     client = GeminiClient()
     assert client.is_configured()
     assert client.api_key == "test-key-from-env"
-    assert client.model == "gemini-2.5-flash-lite"
+    assert client.model == "gemini-3.5-flash-lite"
     assert client.timeout_seconds == 60.0
 
 
@@ -82,7 +82,7 @@ def test_generate_json_strips_fences_and_logs_metrics(tmp_path: Path, caplog: py
     assert len(success_records) == 1
     rec = success_records[0]
     assert rec.duration_ms >= 0
-    assert rec.extra_data["model"] == "gemini-2.5-flash-lite"
+    assert rec.extra_data["model"] == "gemini-3.5-flash-lite"
     assert rec.extra_data["prompt_tokens"] == 200
     assert rec.extra_data["output_tokens"] == 30
     assert rec.extra_data["total_tokens"] == 230

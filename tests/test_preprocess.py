@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import cv2
-import fitz
+import pymupdf
 import numpy as np
 import pytest
 from sqlmodel import Session, SQLModel
@@ -95,11 +95,11 @@ def test_clean_image_grayscale_deskew_and_db_update(tmp_path: Path) -> None:
 
 def test_clean_multipage_pdf_renders_at_200_dpi(tmp_path: Path) -> None:
     pdf_path = tmp_path / "multi_page.pdf"
-    doc = fitz.open()
+    doc = pymupdf.open()
     for page_num in (1, 2):
         page = doc.new_page(width=612, height=792)  # US Letter (8.5 x 11 in)
         page.insert_text((72, 100), f"Inspection Sheet Page {page_num}", fontsize=18)
-        page.draw_rect(fitz.Rect(72, 140, 540, 600), width=1.5)
+        page.draw_rect(pymupdf.Rect(72, 140, 540, 600), width=1.5)
     doc.save(str(pdf_path))
     doc.close()
 
@@ -111,9 +111,9 @@ def test_clean_multipage_pdf_renders_at_200_dpi(tmp_path: Path) -> None:
     first = cv2.imread(str(pages[0]), cv2.IMREAD_UNCHANGED)
     assert first is not None
     assert first.ndim == 2
-    # 8.5 in * 200 DPI = 1700 px, 11 in * 200 DPI = 2200 px
-    assert abs(first.shape[1] - 1700) <= 5
-    assert abs(first.shape[0] - 2200) <= 5
+    # Content-cropped page at 200 DPI should remain high resolution (smaller than or equal to full 1700x2200).
+    assert 800 <= first.shape[1] <= 1710
+    assert 900 <= first.shape[0] <= 2210
 
 
 def test_clean_blank_image_does_not_crash() -> None:

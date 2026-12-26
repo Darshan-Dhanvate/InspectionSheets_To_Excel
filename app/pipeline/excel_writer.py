@@ -22,15 +22,19 @@ from typing import Any
 
 from openpyxl import Workbook
 from openpyxl.comments import Comment
-from openpyxl.styles import Font, PatternFill
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from sqlmodel import Session, select
 
 from app.config import PROJECT_ROOT
 from app.logging_config import get_stage_logger, log_pipeline_event
 from app.models import AuditLog, Cell, CellStatus, Job
-from app.pipeline.gemini_reader import extract_column_headers
-from app.pipeline.validator import load_rules_for_job
+from app.pipeline.gemini_reader import extract_column_headers, load_page_metadata
+from app.pipeline.grid_utils import (
+    detect_merged_column_pair_rows,
+    detect_merged_sample_rows,
+)
+from app.pipeline.validator import _detect_spec_columns, load_rules_for_job
 
 STAGE = "excel_writer"
 logger = get_stage_logger(STAGE)
@@ -42,6 +46,7 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _HEADER_FONT = Font(bold=True)
 _HEADER_FILL = PatternFill(fill_type="solid", start_color="DCE6F1", end_color="DCE6F1")
 _FLAGGED_FILL = PatternFill(fill_type="solid", start_color="FFF59D", end_color="FFF59D")
+_MERGED_CENTER_ALIGN = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
 
 def sanitize_template_name(template_name: str) -> str:
@@ -67,13 +72,36 @@ def resolve_cell_value(cell: Cell) -> str | None:
 
 
 def _auto_size_columns(ws) -> None:
+    merged_coords: set[tuple[int, int]] = set()
+    for rng in ws.merged_cells.ranges:
+        if rng.max_col > rng.min_col:
+            for r in range(rng.min_row, rng.max_row + 1):
+                for c in range(rng.min_col, rng.max_col + 1):
+                    merged_coords.add((r, c))
+
     for col_idx in range(1, ws.max_column + 1):
         max_len = 0
         for row_idx in range(1, ws.max_row + 1):
+            if (row_idx, col_idx) in merged_coords:
+                continue
             val = ws.cell(row=row_idx, column=col_idx).value
             if val is not None:
                 max_len = max(max_len, len(str(val)))
         ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 3, 10), 48)
+
+
+def _build_flagged_comment(cell: Cell) -> Comment:
+    conf_str = f"{cell.confidence:.2f}" if cell.confidence is not None else "n/a"
+    raw_str = cell.raw_text if cell.raw_text is not None else ""
+    lines = [
+        f"raw_text: {raw_str}",
+        f"confidence: {conf_str}",
+        f"status: {cell.status.value}",
+    ]
+    if cell.second_pass_value is not None:
+        lines.append(f"first_pass: {cell.value or ''}")
+        lines.append(f"second_pass: {cell.second_pass_value}")
+    return Comment("\n".join(lines), "inspection-to-excel")
 
 
 def _format_iso(dt) -> str:
@@ -84,33 +112,152 @@ def _write_page_sheet(
     ws,
     page_cells: list[Cell],
     headers: list[str],
+    metadata: dict[str, str] | None = None,
+    page_image_path: Path | None = None,
 ) -> None:
     row_offset = 1
+    if metadata:
+        for meta_key, meta_val in metadata.items():
+            key_cell = ws.cell(row=row_offset, column=1, value=meta_key)
+            key_cell.font = _HEADER_FONT
+            key_cell.fill = _HEADER_FILL
+            ws.cell(row=row_offset, column=2, value=meta_val)
+            row_offset += 1
+        row_offset += 1  # Blank spacer row between metadata block and table
+
     if headers:
         for col_idx, header in enumerate(headers, start=1):
-            xl_cell = ws.cell(row=1, column=col_idx, value=header)
+            xl_cell = ws.cell(row=row_offset, column=col_idx, value=header)
             xl_cell.font = _HEADER_FONT
             xl_cell.fill = _HEADER_FILL
-        row_offset = 2
+        row_offset += 1
 
+    sample_span: tuple[int, int] | None = None
+    merged_rows: set[int] = set()
+    spec_span: tuple[int, int] | None = None
+    merged_spec_rows: set[int] = set()
+    if page_cells and headers:
+        upper_col, lower_col, sample_cols = _detect_spec_columns(headers)
+        total_rows = max(c.row_index for c in page_cells) + 1
+        total_cols = max(len(headers), max(c.col_index for c in page_cells) + 1)
+
+        if upper_col is not None and lower_col is not None and lower_col == upper_col + 1:
+            spec_detected = detect_merged_column_pair_rows(
+                page_image_path,
+                total_rows=total_rows,
+                total_cols=total_cols,
+                left_col=upper_col,
+                right_col=lower_col,
+            )
+            if spec_detected:
+                spec_span = (upper_col, lower_col)
+                merged_spec_rows = spec_detected
+
+        if len(sample_cols) >= 2:
+            s_start = min(sample_cols)
+            s_end = max(sample_cols)
+            detected = detect_merged_sample_rows(
+                page_image_path,
+                total_rows=total_rows,
+                total_cols=total_cols,
+                sample_start_col=s_start,
+                sample_end_col=s_end,
+            )
+            if detected:
+                sample_span = (s_start, s_end)
+                merged_rows = detected
+
+    cells_by_row: dict[int, list[Cell]] = {}
     for cell in page_cells:
-        excel_row = cell.row_index + row_offset
-        excel_col = cell.col_index + 1
-        xl_cell = ws.cell(row=excel_row, column=excel_col, value=resolve_cell_value(cell))
+        cells_by_row.setdefault(cell.row_index, []).append(cell)
 
-        is_unreviewed_flagged = cell.status in FLAGGED_STATUSES and not cell.reviewed
-        if is_unreviewed_flagged:
-            xl_cell.fill = _FLAGGED_FILL
-            conf_str = f"{cell.confidence:.2f}" if cell.confidence is not None else "n/a"
-            raw_str = cell.raw_text if cell.raw_text is not None else ""
-            comment_text = f"raw_text: {raw_str}\nconfidence: {conf_str}\nstatus: {cell.status.value}"
-            xl_cell.comment = Comment(comment_text, "inspection-to-excel")
+    for row_index, row_cells in sorted(cells_by_row.items()):
+        excel_row = row_index + row_offset
+
+        merge_anchor: Cell | None = None
+        if sample_span is not None and row_index in merged_rows:
+            s_start, s_end = sample_span
+            non_empty_in_span = [
+                c
+                for c in row_cells
+                if s_start <= c.col_index <= s_end and (resolve_cell_value(c) or "").strip()
+            ]
+            if len(non_empty_in_span) == 1:
+                merge_anchor = non_empty_in_span[0]
+
+        spec_merge_anchor: Cell | None = None
+        if spec_span is not None and row_index in merged_spec_rows:
+            sp_start, sp_end = spec_span
+            non_empty_spec = [
+                c
+                for c in row_cells
+                if sp_start <= c.col_index <= sp_end and (resolve_cell_value(c) or "").strip()
+            ]
+            if len(non_empty_spec) == 1:
+                spec_merge_anchor = non_empty_spec[0]
+
+        for cell in row_cells:
+            if sample_span is not None and merge_anchor is not None:
+                s_start, s_end = sample_span
+                if s_start <= cell.col_index <= s_end:
+                    continue
+            if spec_span is not None and spec_merge_anchor is not None:
+                sp_start, sp_end = spec_span
+                if sp_start <= cell.col_index <= sp_end:
+                    continue
+            excel_col = cell.col_index + 1
+            xl_cell = ws.cell(row=excel_row, column=excel_col, value=resolve_cell_value(cell))
+
+            is_unreviewed_flagged = cell.status in FLAGGED_STATUSES and not cell.reviewed
+            if is_unreviewed_flagged:
+                xl_cell.fill = _FLAGGED_FILL
+                xl_cell.comment = _build_flagged_comment(cell)
+
+        if spec_span is not None and spec_merge_anchor is not None:
+            sp_start, sp_end = spec_span
+            start_col_xl = sp_start + 1
+            end_col_xl = sp_end + 1
+            anchor_xl = ws.cell(
+                row=excel_row,
+                column=start_col_xl,
+                value=resolve_cell_value(spec_merge_anchor),
+            )
+            anchor_xl.alignment = _MERGED_CENTER_ALIGN
+            if spec_merge_anchor.status in FLAGGED_STATUSES and not spec_merge_anchor.reviewed:
+                anchor_xl.fill = _FLAGGED_FILL
+                anchor_xl.comment = _build_flagged_comment(spec_merge_anchor)
+            ws.merge_cells(
+                start_row=excel_row,
+                start_column=start_col_xl,
+                end_row=excel_row,
+                end_column=end_col_xl,
+            )
+
+        if sample_span is not None and merge_anchor is not None:
+            s_start, s_end = sample_span
+            start_col_xl = s_start + 1
+            end_col_xl = s_end + 1
+            anchor_xl = ws.cell(
+                row=excel_row,
+                column=start_col_xl,
+                value=resolve_cell_value(merge_anchor),
+            )
+            anchor_xl.alignment = _MERGED_CENTER_ALIGN
+            if merge_anchor.status in FLAGGED_STATUSES and not merge_anchor.reviewed:
+                anchor_xl.fill = _FLAGGED_FILL
+                anchor_xl.comment = _build_flagged_comment(merge_anchor)
+            ws.merge_cells(
+                start_row=excel_row,
+                start_column=start_col_xl,
+                end_row=excel_row,
+                end_column=end_col_xl,
+            )
 
     _auto_size_columns(ws)
 
 
 def _write_flagged_sheet(ws, cells: list[Cell]) -> None:
-    headers = ["row", "col", "value", "status", "reviewed_by", "reviewed_at", "page"]
+    headers = ["row", "col", "value", "status", "reviewed_by", "reviewed_at", "page", "second_pass_value"]
     for col_idx, header in enumerate(headers, start=1):
         xl_cell = ws.cell(row=1, column=col_idx, value=header)
         xl_cell.font = _HEADER_FONT
@@ -127,6 +274,7 @@ def _write_flagged_sheet(ws, cells: list[Cell]) -> None:
         ws.cell(row=row_num, column=5, value=cell.reviewed_by or "")
         ws.cell(row=row_num, column=6, value=_format_iso(cell.reviewed_at))
         ws.cell(row=row_num, column=7, value=cell.page)
+        ws.cell(row=row_num, column=8, value=cell.second_pass_value or "")
         if cell.status in FLAGGED_STATUSES and not cell.reviewed:
             ws.cell(row=row_num, column=3).fill = _FLAGGED_FILL
 
@@ -239,7 +387,30 @@ def _export_with_session(
         title = f"Page {page_num}"[:31]
         ws = default_ws if idx == 0 else wb.create_sheet(title=title)
         ws.title = title
-        _write_page_sheet(ws, page_map.get(page_num, []), headers)
+
+        page_meta: dict[str, str] = {}
+        page_headers = headers
+        page_img_path: Path | None = None
+        if job.cleaned_file:
+            candidate_img = Path(job.cleaned_file).parent / f"page_{page_num}.png"
+            if candidate_img.is_file():
+                page_img_path = candidate_img
+            sidecar = load_page_metadata(candidate_img)
+            raw_meta = sidecar.get("metadata")
+            if isinstance(raw_meta, dict):
+                page_meta = {str(k): str(v) for k, v in raw_meta.items() if v is not None and str(v).strip()}
+            if not page_headers:
+                raw_hdrs = sidecar.get("headers")
+                if isinstance(raw_hdrs, list) and any(str(h).strip() for h in raw_hdrs):
+                    page_headers = [str(h).strip() for h in raw_hdrs]
+
+        _write_page_sheet(
+            ws,
+            page_map.get(page_num, []),
+            page_headers,
+            metadata=page_meta,
+            page_image_path=page_img_path,
+        )
 
     flagged_ws = wb.create_sheet(title="Flagged")
     _write_flagged_sheet(flagged_ws, cells)

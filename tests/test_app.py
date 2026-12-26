@@ -74,7 +74,7 @@ def test_pages_and_health(client) -> None:
     assert health_res.status_code == 200
     payload = health_res.json()
     assert payload["status"] == "ok"
-    assert payload["gemini_model"] == "gemini-2.5-flash-lite"
+    assert payload["gemini_model"] == "gemini-3.5-flash-lite"
     assert payload["gemini_configured"] is False
     assert payload["google_sheets_configured"] is False
     assert "x-request-id" in health_res.headers
@@ -113,7 +113,7 @@ def test_upload_triggers_preprocess_and_fails_without_api_key(client) -> None:
 def test_end_to_end_pipeline_review_and_excel_download(client) -> None:
     test_client, settings = client
     mock_gemini = MagicMock(spec=GeminiClient)
-    mock_gemini.model = "gemini-2.5-flash-lite"
+    mock_gemini.model = "gemini-3.5-flash-lite"
     mock_gemini.generate_json.side_effect = [
         {
             "rows": [
@@ -351,7 +351,7 @@ def test_unhandled_exception_hides_traceback(client) -> None:
 
 
 def test_unconfigured_clients() -> None:
-    gemini = GeminiClient(api_key="", model="gemini-2.5-flash-lite")
+    gemini = GeminiClient(api_key="", model="gemini-3.5-flash-lite")
     assert not gemini.is_configured()
     with pytest.raises(GeminiNotConfiguredError):
         gemini.generate_content("hello")

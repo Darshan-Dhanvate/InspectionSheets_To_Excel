@@ -61,23 +61,36 @@
         <div class="crop-panel">
           <img id="cell-crop" class="crop-image" alt="Cropped cell region">
           <p id="crop-fallback" class="muted hidden">No crop image available for this cell.</p>
+          <p id="crop-caption" class="crop-caption muted small-note">Source cell image</p>
         </div>
 
         <div class="cell-details">
           <div class="cell-header">
             <span id="cell-location" class="mono">Page 1 · Row 0, Col 0</span>
-            <span id="cell-status-badge" class="badge">—</span>
+            <div class="cell-badges">
+              <span id="cell-limit-badge" class="badge limit-badge hidden">Limits: —</span>
+              <span id="cell-status-badge" class="badge">—</span>
+            </div>
           </div>
 
-          <dl class="metric-grid">
-            <div>
-              <dt>AI Value</dt>
-              <dd id="ai-value">—</dd>
+          <div id="conflict-banner" class="conflict-banner hidden" role="alert">
+            Reads differ — compare both values against the cell image before approving.
+          </div>
+
+          <div class="reads-compare">
+            <div id="first-read-card" class="read-card">
+              <span class="read-label">First Read (AI)</span>
+              <strong id="ai-value" class="read-value">—</strong>
+              <button type="button" id="use-first-btn" class="secondary read-pick-btn">Use first</button>
             </div>
-            <div>
-              <dt>Second-Pass Value</dt>
-              <dd id="second-pass-value">—</dd>
+            <div id="second-read-card" class="read-card">
+              <span class="read-label">Second Read (Crop)</span>
+              <strong id="second-pass-value" class="read-value">—</strong>
+              <button type="button" id="use-second-btn" class="secondary read-pick-btn">Use second</button>
             </div>
+          </div>
+
+          <dl class="metric-grid metric-grid-compact">
             <div>
               <dt>Confidence</dt>
               <dd id="cell-confidence">—</dd>

@@ -51,6 +51,10 @@ class CellRead(BaseModel):
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[datetime] = None
     crop_url: Optional[str] = None
+    column_name: Optional[str] = None
+    limit_text: Optional[str] = None
+    reads_differ: bool = False
+    merged_span: bool = False
 
 
 class JobSummary(BaseModel):

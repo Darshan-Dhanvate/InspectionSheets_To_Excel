@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlmodel import Session, select
 
 from app.config import Settings
@@ -13,7 +13,14 @@ from app.database import get_session
 from app.logging_config import log_pipeline_event
 from app.models import AuditLog, Cell, CellStatus, Job, JobStatus, utc_now
 from app.pipeline import excel_writer
+from app.pipeline.gemini_reader import extract_column_headers, load_page_metadata
+from app.pipeline.grid_utils import build_merged_cell_spans, values_match
 from app.pipeline.second_pass import FLAGGED_STATUSES, crop_cell_region, resolve_page_image_path
+from app.pipeline.validator import (
+    _index_column_rules,
+    compute_row_spec_bounds_map,
+    load_rules_for_job,
+)
 from app.schemas import (
     AuditLogRead,
     CellRead,
@@ -33,7 +40,14 @@ def _get_settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
-def _ensure_cell_crop(job: Job, cell: Cell, page_dims: dict[int, tuple[int, int]], settings: Settings) -> str | None:
+def _ensure_cell_crop(
+    job: Job,
+    cell: Cell,
+    page_dims: dict[int, tuple[int, int]],
+    settings: Settings,
+    *,
+    col_span: tuple[int, int] | None = None,
+) -> str | None:
     """Return `/crops/<job_id>/<cell_id>.png`, generating the crop on demand if missing."""
     crops_root = settings.upload_dir / "crops"
     crop_path = crops_root / job.id / f"{cell.id}.png"
@@ -50,6 +64,7 @@ def _ensure_cell_crop(job: Job, cell: Cell, page_dims: dict[int, tuple[int, int]
                 total_rows=total_rows,
                 total_cols=total_cols,
                 output_path=crop_path,
+                col_span=col_span,
             )
         except Exception as exc:
             logger.warning(
@@ -68,6 +83,73 @@ def _compute_page_dims(cells: list[Cell]) -> dict[int, tuple[int, int]]:
     return page_dims
 
 
+def _format_limit_text(
+    col_rule: dict | None,
+    row_bounds: tuple[float | None, float | None] | None,
+) -> str | None:
+    low: float | None = None
+    high: float | None = None
+    if col_rule:
+        if col_rule.get("min") is not None:
+            low = float(col_rule["min"])
+        if col_rule.get("max") is not None:
+            high = float(col_rule["max"])
+    if row_bounds is not None:
+        r_low, r_high = row_bounds
+        if low is None and r_low is not None:
+            low = r_low
+        if high is None and r_high is not None:
+            high = r_high
+    if low is None and high is None:
+        return None
+    if low is not None and high is not None:
+        return f"{low:g} – {high:g}"
+    if high is not None:
+        return f"Max {high:g}"
+    return f"Min {low:g}"
+
+
+def _build_page_review_context(
+    job: Job,
+    all_cells: list[Cell],
+    page_dims: dict[int, tuple[int, int]],
+    settings: Settings,
+) -> tuple[
+    dict[int, list[str]],
+    dict[int, dict[tuple[int, int], tuple[int, int]]],
+    dict[int, dict],
+    dict[str, tuple[float | None, float | None]],
+]:
+    loaded_rules = load_rules_for_job(
+        job,
+        rules_dir=settings.rules_dir,
+        upload_rules_dir=settings.upload_dir / "rules",
+    )
+    fallback_headers = extract_column_headers(loaded_rules)
+    col_rules = _index_column_rules(loaded_rules)
+    row_bounds_map = compute_row_spec_bounds_map(job, all_cells, loaded_rules=loaded_rules)
+
+    page_headers: dict[int, list[str]] = {}
+    page_spans: dict[int, dict[tuple[int, int], tuple[int, int]]] = {}
+    for page_num, (total_rows, total_cols) in page_dims.items():
+        page_path = resolve_page_image_path(job, page_num)
+        headers: list[str] = list(fallback_headers)
+        if page_path is not None:
+            meta = load_page_metadata(page_path)
+            raw_hdrs = meta.get("headers")
+            if isinstance(raw_hdrs, list) and any(str(h).strip() for h in raw_hdrs):
+                headers = [str(h).strip() for h in raw_hdrs]
+        page_headers[page_num] = headers
+        if page_path is not None and headers:
+            page_spans[page_num] = build_merged_cell_spans(
+                page_path,
+                headers=headers,
+                total_rows=total_rows,
+                total_cols=max(total_cols, len(headers)),
+            )
+    return page_headers, page_spans, col_rules, row_bounds_map
+
+
 def _serialize_cell(
     job: Job,
     cell: Cell,
@@ -75,10 +157,30 @@ def _serialize_cell(
     settings: Settings,
     *,
     include_crop: bool,
+    page_headers: dict[int, list[str]] | None = None,
+    page_spans: dict[int, dict[tuple[int, int], tuple[int, int]]] | None = None,
+    col_rules: dict[int, dict] | None = None,
+    row_bounds_map: dict[str, tuple[float | None, float | None]] | None = None,
 ) -> CellRead:
     data = CellRead.model_validate(cell)
+    col_span = (page_spans or {}).get(cell.page, {}).get((cell.row_index, cell.col_index))
+    data.merged_span = bool(col_span is not None and col_span[1] > col_span[0])
+
+    headers = (page_headers or {}).get(cell.page, [])
+    if 0 <= cell.col_index < len(headers) and headers[cell.col_index]:
+        data.column_name = headers[cell.col_index]
+
+    data.limit_text = _format_limit_text(
+        (col_rules or {}).get(cell.col_index),
+        (row_bounds_map or {}).get(cell.id),
+    )
+
+    first = (cell.value or "").strip()
+    second = (cell.second_pass_value or "").strip()
+    data.reads_differ = bool(first and second and not values_match(first, second))
+
     if include_crop:
-        data.crop_url = _ensure_cell_crop(job, cell, page_dims, settings)
+        data.crop_url = _ensure_cell_crop(job, cell, page_dims, settings, col_span=col_span)
     return data
 
 
@@ -119,6 +221,9 @@ def _build_review_response(
         ).all()
     )
     page_dims = _compute_page_dims(all_cells)
+    page_headers, page_spans, col_rules, row_bounds_map = _build_page_review_context(
+        job, all_cells, page_dims, settings
+    )
     flagged_cells = [c for c in all_cells if c.status in FLAGGED_STATUSES and not c.reviewed]
     reviewed_count = sum(1 for c in all_cells if c.reviewed)
     visible_cells = flagged_cells if flagged_only else all_cells
@@ -139,6 +244,10 @@ def _build_review_response(
                 settings,
                 include_crop=(cell.status in FLAGGED_STATUSES and not cell.reviewed)
                 or (settings.upload_dir / "crops" / job.id / f"{cell.id}.png").is_file(),
+                page_headers=page_headers,
+                page_spans=page_spans,
+                col_rules=col_rules,
+                row_bounds_map=row_bounds_map,
             )
             for cell in visible_cells
         ],
@@ -173,10 +282,12 @@ def _finalize_if_complete(job: Job, session: Session, settings: Settings) -> tup
 def get_job_review(
     job_id: str,
     request: Request,
+    response: Response,
     flagged_only: bool = Query(default=True),
     session: Session = Depends(get_session),
 ) -> JobReviewResponse:
     """Retrieve flagged cells (with crop image URLs) and audit log history for a job."""
+    response.headers["Cache-Control"] = "no-store"
     job = session.get(Job, job_id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Job {job_id} not found.")

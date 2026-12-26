@@ -32,7 +32,9 @@ def session():
 
 
 def test_prompt_constant_and_column_headers() -> None:
-    assert "Extract the full table as JSON" in TABLE_EXTRACTION_PROMPT
+    assert "metadata" in TABLE_EXTRACTION_PROMPT
+    assert "headers" in TABLE_EXTRACTION_PROMPT
+    assert "0.95\"" not in TABLE_EXTRACTION_PROMPT  # avoid parroted example confidence
     assert build_extraction_prompt(None) == TABLE_EXTRACTION_PROMPT
 
     rules_headers = {"column_headers": ["Item", "Measured Value", "Spec Range", "Status"]}
@@ -60,8 +62,10 @@ def test_extract_table_maps_and_persists_cells(session: Session, tmp_path: Path)
     cleaned_page.write_bytes(b"fake-png")
 
     mock_client = MagicMock(spec=GeminiClient)
-    mock_client.model = "gemini-2.5-flash-lite"
+    mock_client.model = "gemini-3.5-flash-lite"
     mock_client.generate_json.return_value = {
+        "metadata": {"Supplier Name": "Aakar Foundry", "Part No": "776547"},
+        "headers": ["Temp", "Pressure"],
         "rows": [
             {
                 "row_index": 0,
@@ -135,11 +139,142 @@ def test_extract_table_invalid_payload_raises(session: Session, tmp_path: Path) 
     session.refresh(job)
 
     mock_client = MagicMock(spec=GeminiClient)
-    mock_client.model = "gemini-2.5-flash-lite"
+    mock_client.model = "gemini-3.5-flash-lite"
     mock_client.generate_json.return_value = {"unexpected": []}
 
     with pytest.raises(GeminiError, match="missing a 'rows' list"):
         extract_table(job, tmp_path / "page_1.png", gemini_client=mock_client, session=session)
+
+
+def test_extract_table_reconciles_merged_spec_split_into_upper_and_lower(
+    session: Session,
+    tmp_path: Path,
+) -> None:
+    """When Spec Upper and Spec Lower share one merged box, split fragments collapse back to Upper."""
+    import cv2
+    import numpy as np
+
+    # Build a 2-data-row + 1-header-row, 5-column grid:
+    # Item | Parameter | Spec Upper | Spec Lower | Remark
+    width, height = 900, 320
+    img = np.full((height, width, 3), 255, dtype=np.uint8)
+    y_lines = [40, 100, 180, 260]
+    x_lines = [40, 120, 360, 520, 680, 860]
+    for y in y_lines:
+        cv2.line(img, (x_lines[0], y), (x_lines[-1], y), (0, 0, 0), 2)
+    for x in (x_lines[0], x_lines[1], x_lines[2], x_lines[4], x_lines[5]):
+        cv2.line(img, (x, y_lines[0]), (x, y_lines[-1]), (0, 0, 0), 2)
+    # Divider between Spec Upper (col 2) and Spec Lower (col 3) drawn on header & row 1 ONLY
+    cv2.line(img, (x_lines[3], y_lines[0]), (x_lines[3], y_lines[1]), (0, 0, 0), 2)
+    cv2.line(img, (x_lines[3], y_lines[2]), (x_lines[3], y_lines[3]), (0, 0, 0), 2)
+
+    # Draw text across the missing divider on row 0 to ensure morph opening ignores it
+    cv2.putText(img, "Ra 1.60 Max", (385, 148), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2)
+
+    page_path = tmp_path / "page_1.png"
+    assert cv2.imwrite(str(page_path), img)
+
+    job = Job(template_name="spec_merge", source_file=str(page_path), cleaned_file=str(page_path))
+    session.add(job)
+    session.commit()
+    session.refresh(job)
+
+    mock_client = MagicMock(spec=GeminiClient)
+    mock_client.model = "gemini-3.5-flash-lite"
+    mock_client.generate_json.return_value = {
+        "headers": ["Item", "Parameter", "Spec Upper", "Spec Lower", "Remark"],
+        "rows": [
+            {
+                "row_index": 0,
+                "cells": [
+                    {"col_index": 0, "value": "1", "raw_text": "1", "confidence": 0.99},
+                    {"col_index": 1, "value": "Finish", "raw_text": "Finish", "confidence": 0.98},
+                    {"col_index": 2, "value": "Ra 1.60", "raw_text": "Ra 1.60 Max", "confidence": 0.95},
+                    {"col_index": 3, "value": "Max", "raw_text": "", "confidence": 0.0},
+                    {"col_index": 4, "value": "ok", "raw_text": "ok", "confidence": 0.90},
+                ],
+            },
+            {
+                "row_index": 1,
+                "cells": [
+                    {"col_index": 0, "value": "2", "raw_text": "2", "confidence": 0.99},
+                    {"col_index": 1, "value": "Hole", "raw_text": "Hole", "confidence": 0.98},
+                    {"col_index": 2, "value": "16.11", "raw_text": "16.11", "confidence": 0.95},
+                    {"col_index": 3, "value": "16.00", "raw_text": "16.00", "confidence": 0.95},
+                    {"col_index": 4, "value": None, "raw_text": "", "confidence": 1.0},
+                ],
+            },
+        ],
+    }
+
+    extract_table(job, page_path, page=1, gemini_client=mock_client, session=session)
+    stored = {
+        (c.row_index, c.col_index): c
+        for c in session.exec(select(Cell).where(Cell.job_id == job.id)).all()
+    }
+    assert stored[(0, 2)].value == "Ra 1.60 Max"
+    assert stored[(0, 2)].status == CellStatus.OK
+    assert stored[(0, 3)].value is None
+    assert stored[(0, 3)].status == CellStatus.EMPTY
+
+    # Split row 1 remains unchanged
+    assert stored[(1, 2)].value == "16.11"
+    assert stored[(1, 3)].value == "16.00"
+
+
+def test_extract_table_moves_unclosed_paren_continuation_back_into_parameter(
+    session: Session,
+    tmp_path: Path,
+) -> None:
+    """An unmatched '(' fragment landing in Spec Upper is merged back into Parameter."""
+    job = Job(template_name="wrap_paren", source_file=str(tmp_path / "page_1.png"))
+    session.add(job)
+    session.commit()
+    session.refresh(job)
+
+    mock_client = MagicMock(spec=GeminiClient)
+    mock_client.model = "gemini-3.5-flash-lite"
+    mock_client.generate_json.return_value = {
+        "headers": ["Item", "Parameter", "Spec Upper", "Spec Lower", "Remark"],
+        "rows": [
+            {
+                "row_index": 0,
+                "cells": [
+                    {"col_index": 0, "value": "10", "raw_text": "10", "confidence": 0.98},
+                    {
+                        "col_index": 1,
+                        "value": "Material ref P/N 100 OR 200\nGrade B per Std)",
+                        "raw_text": "Material ref P/N 100 OR 200\nGrade B per Std)",
+                        "confidence": 0.95,
+                    },
+                    {"col_index": 2, "value": "(TypeX-", "raw_text": "(TypeX-", "confidence": 0.95},
+                    {"col_index": 3, "value": None, "raw_text": "", "confidence": 1.0},
+                    {"col_index": 4, "value": "ok", "raw_text": "ok", "confidence": 0.9},
+                ],
+            },
+            {
+                "row_index": 1,
+                "cells": [
+                    {"col_index": 0, "value": "11", "raw_text": "11", "confidence": 0.98},
+                    {"col_index": 1, "value": "Thread", "raw_text": "Thread", "confidence": 0.95},
+                    {"col_index": 2, "value": "M8 x 1.0 - 6H", "raw_text": "M8 x 1.0 - 6H", "confidence": 0.95},
+                    {"col_index": 3, "value": None, "raw_text": "", "confidence": 1.0},
+                    {"col_index": 4, "value": "ok", "raw_text": "ok", "confidence": 0.9},
+                ],
+            },
+        ],
+    }
+
+    extract_table(job, tmp_path / "page_1.png", page=1, gemini_client=mock_client, session=session)
+    stored = {
+        (c.row_index, c.col_index): c
+        for c in session.exec(select(Cell).where(Cell.job_id == job.id)).all()
+    }
+    assert stored[(0, 1)].value == "Material ref P/N 100 OR 200 (TypeX-\nGrade B per Std)"
+    assert stored[(0, 2)].value is None
+    assert stored[(0, 2)].status == CellStatus.EMPTY
+    # Normal non-parenthesized spec stays in Spec Upper
+    assert stored[(1, 2)].value == "M8 x 1.0 - 6H"
 
 
 @pytest.mark.skip(reason="Manual live test: set GEMINI_API_KEY and place images in sample_images/")

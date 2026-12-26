@@ -57,7 +57,7 @@ class Settings:
 
     # Gemini AI
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash-lite"
+    gemini_model: str = "gemini-3.5-flash-lite"
     gemini_max_retries: int = 3
     gemini_retry_base_seconds: float = 1.0
     gemini_min_interval_seconds: float = 0.2
@@ -110,7 +110,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         port=_get_int("PORT", 8000),
         database_url=os.getenv("DATABASE_URL", default_db) or default_db,
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip() or "gemini-2.5-flash-lite",
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
         gemini_max_retries=_get_int("GEMINI_MAX_RETRIES", 3),
         gemini_retry_base_seconds=_get_float("GEMINI_RETRY_BASE_SECONDS", 1.0),
         gemini_min_interval_seconds=_get_float("GEMINI_MIN_INTERVAL_SECONDS", 0.2),

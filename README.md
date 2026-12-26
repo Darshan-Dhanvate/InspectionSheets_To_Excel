@@ -14,7 +14,7 @@ A FastAPI web application for converting scanned or photographed inspection shee
 - `app/schemas.py` — Pydantic request/response schemas.
 - `app/api/` — Upload/job (`uploads.py`), review (`reviews.py`), and export (`reports.py`) endpoints.
 - `app/pipeline/` — Stubs for `preprocess`, `gemini_reader`, `validator`, `second_pass`, and `excel_writer`.
-- `app/services/` — Thread-safe `GeminiClient` (`google-genai`, `gemini-2.5-flash-lite`) with rate limiting/retries and optional `GoogleSheetsService` stub.
+- `app/services/` — Thread-safe `GeminiClient` (`google-genai`, `gemini-3.5-flash-lite`) with rate limiting/retries and optional `GoogleSheetsService` stub.
 - `app/static/` — Lightweight HTML, vanilla JS, and CSS for Upload (`/`) and Review (`/review`).
 - `rules/` — Per-sheet-type `rules.json` definitions.
 - `templates/` — Reserved for Jinja2 server templates if needed.

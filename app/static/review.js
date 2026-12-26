@@ -18,10 +18,17 @@
   const cellCard = document.getElementById("cell-card");
   const cellCrop = document.getElementById("cell-crop");
   const cropFallback = document.getElementById("crop-fallback");
+  const cropCaption = document.getElementById("crop-caption");
   const cellLocation = document.getElementById("cell-location");
+  const cellLimitBadge = document.getElementById("cell-limit-badge");
   const cellStatusBadge = document.getElementById("cell-status-badge");
+  const conflictBanner = document.getElementById("conflict-banner");
+  const firstReadCard = document.getElementById("first-read-card");
+  const secondReadCard = document.getElementById("second-read-card");
   const aiValue = document.getElementById("ai-value");
   const secondPassValue = document.getElementById("second-pass-value");
+  const useFirstBtn = document.getElementById("use-first-btn");
+  const useSecondBtn = document.getElementById("use-second-btn");
   const cellConfidence = document.getElementById("cell-confidence");
   const cellRawText = document.getElementById("cell-raw-text");
 
@@ -109,14 +116,37 @@
     if (currentIndex >= flaggedCells.length) currentIndex = flaggedCells.length - 1;
 
     const cell = flaggedCells[currentIndex];
-    cellLocation.textContent = `Page ${cell.page} · Row ${cell.row_index}, Col ${cell.col_index}`;
+    const colLabel = cell.column_name
+      ? `${cell.column_name} (Col ${cell.col_index})`
+      : `Col ${cell.col_index}`;
+    cellLocation.textContent = `Page ${cell.page} · Row ${cell.row_index} · ${colLabel}`;
     cellStatusBadge.textContent = cell.status;
     cellStatusBadge.className = `badge status-${cell.status}`;
 
+    if (cell.limit_text) {
+      cellLimitBadge.textContent = `Limits: ${cell.limit_text}`;
+      cellLimitBadge.classList.remove("hidden");
+    } else {
+      cellLimitBadge.classList.add("hidden");
+    }
+
     aiValue.textContent = cell.value ?? "—";
     secondPassValue.textContent = cell.second_pass_value ?? "—";
+    useFirstBtn.disabled = cell.value == null;
+    useSecondBtn.disabled = cell.second_pass_value == null;
+
+    const hasConflict = Boolean(cell.reads_differ);
+    conflictBanner.classList.toggle("hidden", !hasConflict);
+    firstReadCard.classList.toggle("conflict", hasConflict);
+    secondReadCard.classList.toggle("conflict", hasConflict);
+    confirmedInput.classList.toggle("input-conflict", hasConflict);
+
     cellConfidence.textContent = cell.confidence != null ? `${(cell.confidence * 100).toFixed(1)}%` : "—";
-    cellRawText.textContent = cell.raw_text ?? "—";
+    cellRawText.textContent = cell.raw_text || "—";
+
+    cropCaption.textContent = cell.merged_span
+      ? "Source cell image (merged span)"
+      : "Source cell image";
 
     if (cell.crop_url) {
       cellCrop.src = `${cell.crop_url}?v=${encodeURIComponent(cell.id)}`;
@@ -128,12 +158,29 @@
       cropFallback.classList.remove("hidden");
     }
 
-    confirmedInput.value = cell.second_pass_value ?? cell.value ?? "";
+    // Do not silently substitute a disagreeing second-pass value over the first read.
+    confirmedInput.value = hasConflict
+      ? (cell.value ?? "")
+      : (cell.second_pass_value ?? cell.value ?? "");
     prevBtn.disabled = currentIndex === 0;
     nextBtn.disabled = currentIndex >= flaggedCells.length - 1;
     confirmedInput.focus();
     confirmedInput.select();
   }
+
+  useFirstBtn.addEventListener("click", () => {
+    const cell = flaggedCells[currentIndex];
+    if (!cell) return;
+    confirmedInput.value = cell.value ?? "";
+    confirmedInput.focus();
+  });
+
+  useSecondBtn.addEventListener("click", () => {
+    const cell = flaggedCells[currentIndex];
+    if (!cell) return;
+    confirmedInput.value = cell.second_pass_value ?? "";
+    confirmedInput.focus();
+  });
 
   cellCrop.addEventListener("error", () => {
     cellCrop.classList.add("hidden");
@@ -156,7 +203,10 @@
     downloadXlsxLink.href = xlsxUrl;
     sheetsResult.textContent = "";
     if (data.job.status === "completed") {
-      completedMessage.textContent = "All flagged cells have been reviewed and job status is completed.";
+      completedMessage.textContent =
+        totalFlagged === 0
+          ? "No flagged cells — review not needed. Job status is completed."
+          : "All flagged cells have been reviewed and job status is completed.";
     } else {
       completedMessage.textContent = `Current status: ${data.job.status}.`;
     }

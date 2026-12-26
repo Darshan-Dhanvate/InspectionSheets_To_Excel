@@ -1,12 +1,14 @@
-"""Stage 2: Gemini multimodal table extraction.
+"""Stage 2: Gemini multimodal table, header, and metadata extraction.
 
-Calls `GeminiClient.generate_json()` on each preprocessed page image, maps the
-extracted table into `Cell` SQLModel records (preserving row/column layout),
-and persists them to SQLite.
+Calls `GeminiClient.generate_json()` on each preprocessed page image, saves
+extracted document metadata & printed column headers to a per-page sidecar JSON
+(`page_N.meta.json`), maps table rows into `Cell` SQLModel records preserving
+exact column alignment, and persists them to SQLite.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from pathlib import Path
@@ -16,6 +18,7 @@ from sqlmodel import Session
 
 from app.logging_config import get_stage_logger, log_pipeline_event
 from app.models import Cell, CellStatus, Job
+from app.pipeline.grid_utils import detect_merged_column_pair_rows, detect_spec_columns
 from app.services.gemini_client import GeminiClient, GeminiError
 
 STAGE = "gemini_reader"
@@ -24,15 +27,100 @@ logger = get_stage_logger(STAGE)
 DEFAULT_CONFIDENCE_THRESHOLD = 0.85
 
 # Tunable extraction prompt kept as a module-level constant.
+# Deliberately avoids giving a fixed example confidence like "0.95" so the model
+# reports honest per-cell certainty instead of parroting a constant.
 TABLE_EXTRACTION_PROMPT = (
-    'This is a scanned inspection sheet containing a table with handwritten '
-    'numeric values. Extract the full table as JSON: {"rows": [{"row_index": '
-    '0, "cells": [{"col_index": 0, "value": "12.5", "raw_text": "12.5", '
-    '"confidence": 0.95}]}]}. Rules: value is the number as a string; use '
-    'null for empty cells; raw_text is exactly what is written; confidence '
-    'is your certainty 0-1 for that cell; preserve the sheet\'s row and '
-    'column layout exactly; output ONLY valid JSON.'
+    "This is a scanned inspection report containing a header block above a table "
+    "with printed and handwritten entries.\n\n"
+    "Return ONE valid JSON object with this exact shape:\n"
+    '{\n'
+    '  "metadata": {"Report Title": "...", "Supplier Name": "...", "Inspector": "...", '
+    '"Date": "...", "Part No": "...", "Part Name": "...", "Rev": "...", "Lot Qty": "..."},\n'
+    '  "headers": ["Item", "B no", "Parameter", "Spec Upper", "Spec Lower", "CTQ", '
+    '"Measurement Method", "1", "2", "..."],\n'
+    '  "rows": [\n'
+    '    {"row_index": 0, "cells": [\n'
+    '      {"col_index": 0, "value": "...", "raw_text": "...", "confidence": <float 0.0-1.0>}\n'
+    '    ]}\n'
+    '  ]\n'
+    '}\n\n'
+    "STRICT RULES:\n"
+    "1. METADATA & HEADERS: Extract ALL labeled fields from the header block above the table "
+    "(Supplier Name, Inspector, Date, Part No, Part Name, Rev, Lot Qty, Document No, etc.) into "
+    "\"metadata\" (use null for absent values). Trailing dashes or colons inside labels "
+    "(such as \"Rev. -\", \"Part No-\", \"Part Name-\", \"Lot Qty-\") are label punctuation, "
+    "NOT values — read the actual value printed or written to the right inside that box "
+    "(for example, \"Rev. -\" followed by \"R\" means Rev is \"R\", never \"-\"). "
+    "Preserve exact punctuation inside metadata values — distinguish commas \",\" from underscores "
+    "\"_\" or periods \".\" carefully. "
+    "Extract the table's printed column headings in exact left-to-right order into \"headers\". "
+    "Split merged two-row sub-headers into explicit column names (for example: \"Spec Upper\", "
+    "\"Spec Lower\", \"Sample 1\", ..., \"Sample 16\", \"Remark\").\n"
+    "2. EXACT COLUMN ALIGNMENT & MERGED CELLS: Count the total number of columns N from the printed "
+    "table header and output ALL col_index values 0 through N-1 for EVERY row. NEVER drop blank/empty "
+    "columns (such as CTQ) and NEVER shift trailing columns like Remark into a Sample column. "
+    "When Spec Upper and Spec Lower are physically ONE merged cell containing a single limit "
+    "(e.g. \"Ra 1.60 Max\", \"0.04 Max\", \"0.08 MAX\", \"M8 x 1.0 - 6H\"), place the ENTIRE text "
+    "ONCE in Spec Upper and set Spec Lower to value: null, raw_text: \"\" — NEVER split one merged "
+    "limit across Upper and Lower. "
+    "If a note/description inside Parameter wraps across the empty Specification area right up "
+    "to the CTQ/Method border (especially trailing unclosed parenthesized text on line 1 above its "
+    "closing \")\" on line 2), keep the ENTIRE text together in Parameter and leave Spec Upper, "
+    "Spec Lower, and CTQ as null.\n"
+    "3. NO HALLUCINATION OR AUTOFILL: Inspect EACH row independently for physical ink. NEVER copy, "
+    "carry down, or repeat values (especially \"-\" or \"ok\") from the row above or below into a "
+    "blank row. If a cell is physically blank on the page (empty white space), output value: null, "
+    "raw_text: \"\". If a cell contains a dash \"-\", output \"-\", NOT \"ok\".\n"
+    "4. CAREFUL HANDWRITING & TECHNICAL READING: Preserve exact decimal places, decimal points, "
+    "and trailing zeros in BOTH handwritten values AND small printed tolerances/angles "
+    "(e.g. \"0.730\", \"10.09\", \"± 1.0°\" — do NOT drop \".0\" to \"± 1°\" or the dot to \"± 1 0°\"). "
+    "Distinguish similar printed letters carefully (such as lowercase \"l\" vs \"i\" in words like "
+    "\"Unless\", never \"Uniess\") and similar digits carefully in both handwritten and small bold "
+    "printed text (0 vs 6 vs 8, 2 vs 3 vs 7, 3 vs 9, 1 vs 7, 9 vs 5 — e.g. check ascending Item/B no "
+    "sequences carefully). Preserve technical abbreviations and alloy/text spellings accurately.\n"
+    "5. VALUE & RAW_TEXT: \"value\" is the cleaned string (numbers as strings; null if blank). "
+    "\"raw_text\" is exactly what is written.\n"
+    "6. HONEST CONFIDENCE (0.0 to 1.0): Do NOT output the same constant confidence for every cell. "
+    "Use 0.95-1.0 only for crisp printed text; 0.70-0.90 for clear handwriting; below 0.70 for small, "
+    "blurry, smudged, ambiguous, overwritten, or hard-to-read handwritten characters.\n"
+    "7. Do NOT include the printed header row inside \"rows\" (put it in \"headers\").\n"
+    "8. Output ONLY valid JSON."
 )
+
+
+def page_metadata_path(page_image_path: str | Path) -> Path:
+    """Return the sidecar metadata JSON path alongside a cleaned page PNG."""
+    p = Path(page_image_path)
+    return p.with_suffix(".meta.json")
+
+
+def load_page_metadata(page_image_path: str | Path) -> dict[str, Any]:
+    """Load saved per-page metadata/headers dict if the sidecar JSON exists."""
+    meta_path = page_metadata_path(page_image_path)
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_page_metadata(
+    page_image_path: str | Path,
+    *,
+    metadata: dict[str, Any],
+    headers: list[str],
+) -> Path:
+    """Persist extracted document metadata and column headers next to the page image."""
+    meta_path = page_metadata_path(page_image_path)
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "metadata": metadata,
+        "headers": headers,
+    }
+    meta_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return meta_path
 
 
 def extract_column_headers(rules: dict[str, Any] | None) -> list[str]:
@@ -66,7 +154,8 @@ def build_extraction_prompt(rules: dict[str, Any] | None = None) -> str:
     header_lines = "\n".join(f"  col_index {idx}: {name}" for idx, name in enumerate(headers))
     return (
         f"{TABLE_EXTRACTION_PROMPT}\n\n"
-        "The table uses these exact column headers in order (keep col_index aligned and do not drift):\n"
+        f"The table has EXACTLY {len(headers)} columns (col_index 0..{len(headers) - 1}). "
+        "Keep every row strictly aligned to these headers:\n"
         f"{header_lines}"
     )
 
@@ -122,6 +211,153 @@ def _persist_cells(cells: list[Cell], session: Session | None) -> list[Cell]:
     return cells
 
 
+def _clean_metadata(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for key, val in raw.items():
+        if val is None:
+            continue
+        k = str(key).strip()
+        v = str(val).strip()
+        if k and v:
+            cleaned[k] = v
+    return cleaned
+
+
+def _clean_headers(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return ["" if h is None else str(h).strip() for h in raw]
+
+
+def _reconcile_merged_spec_cells(
+    cells: list[Cell],
+    *,
+    headers: list[str],
+    page_image_path: Path,
+    threshold: float,
+) -> int:
+    """Collapse split Upper+Lower entries back into Upper when the physical divider is absent."""
+    if not cells or not headers:
+        return 0
+    upper_col, lower_col, _ = detect_spec_columns(headers)
+    if upper_col is None or lower_col is None or lower_col != upper_col + 1:
+        return 0
+
+    total_rows = max(c.row_index for c in cells) + 1
+    total_cols = max(len(headers), max(c.col_index for c in cells) + 1)
+    merged_rows = detect_merged_column_pair_rows(
+        page_image_path,
+        total_rows=total_rows,
+        total_cols=total_cols,
+        left_col=upper_col,
+        right_col=lower_col,
+    )
+    if not merged_rows:
+        return 0
+
+    by_row_col: dict[tuple[int, int], Cell] = {(c.row_index, c.col_index): c for c in cells}
+    reconciled = 0
+    for row_idx in sorted(merged_rows):
+        upper = by_row_col.get((row_idx, upper_col))
+        lower = by_row_col.get((row_idx, lower_col))
+        if upper is None or lower is None:
+            continue
+
+        u_val = (upper.value or "").strip()
+        u_raw = (upper.raw_text or "").strip()
+        l_val = (lower.value or "").strip()
+        l_raw = (lower.raw_text or "").strip()
+        if not l_val and not l_raw:
+            continue
+
+        # Case 1: Upper is empty, single merged spec landed in Lower -> move to Upper.
+        if not u_val and not u_raw:
+            upper.value = l_val or l_raw
+            upper.raw_text = l_raw or l_val
+            upper.confidence = lower.confidence
+            upper.status = _cell_status(upper.value, upper.raw_text, upper.confidence, threshold)
+        # Case 2: Upper raw_text already contains the full merged limit (e.g. "Ra 1.60 Max")
+        # and Lower holds a split trailing fragment (e.g. "Max").
+        elif u_raw and l_val.lower() in u_raw.lower():
+            upper.value = u_raw
+            upper.status = _cell_status(upper.value, upper.raw_text, upper.confidence, threshold)
+        elif u_val and l_val.lower() in u_val.lower():
+            pass
+        # Case 3: Truly split fragments -> join conservatively and flag for review.
+        else:
+            joined = f"{u_val or u_raw} {l_val or l_raw}".strip()
+            upper.value = joined
+            upper.raw_text = f"{u_raw} {l_raw}".strip() or joined
+            upper.status = CellStatus.LOW_CONFIDENCE
+
+        lower.value = None
+        lower.raw_text = ""
+        lower.confidence = None
+        lower.status = CellStatus.EMPTY
+        reconciled += 1
+
+    return reconciled
+
+
+def _reconcile_wrapped_parameter_continuation(cells: list[Cell], *, headers: list[str]) -> int:
+    """Move an unmatched opening-paren continuation from Spec Upper back into Parameter."""
+    if not cells or not headers:
+        return 0
+    upper_col, lower_col, _ = detect_spec_columns(headers)
+    if upper_col is None or upper_col <= 0:
+        return 0
+    param_col = upper_col - 1
+
+    by_row_col: dict[tuple[int, int], Cell] = {(c.row_index, c.col_index): c for c in cells}
+    row_indices = sorted({c.row_index for c in cells})
+    moved = 0
+
+    for row_idx in row_indices:
+        param = by_row_col.get((row_idx, param_col))
+        upper = by_row_col.get((row_idx, upper_col))
+        lower = by_row_col.get((row_idx, lower_col)) if lower_col is not None else None
+        if param is None or upper is None:
+            continue
+
+        lower_text = (lower.value or "").strip() if lower is not None else ""
+        if lower_text:
+            continue
+
+        u_text = (upper.value or "").strip()
+        p_text = (param.value or "").strip()
+        if not u_text or not p_text:
+            continue
+
+        # Strictly structural: Spec Upper has an unclosed '(' AND Parameter has an unmatched ')'.
+        u_balance = u_text.count("(") - u_text.count(")")
+        p_balance = p_text.count("(") - p_text.count(")")
+        if u_balance > 0 and p_balance < 0:
+            if "\n" in p_text:
+                first_line, rest = p_text.split("\n", 1)
+                merged_param = f"{first_line.rstrip()} {u_text}\n{rest.lstrip()}"
+            else:
+                merged_param = f"{p_text} {u_text}"
+            param.value = merged_param
+            if param.raw_text:
+                if "\n" in param.raw_text:
+                    r_first, r_rest = param.raw_text.split("\n", 1)
+                    param.raw_text = f"{r_first.rstrip()} {upper.raw_text or u_text}\n{r_rest.lstrip()}"
+                else:
+                    param.raw_text = f"{param.raw_text.rstrip()} {upper.raw_text or u_text}"
+            else:
+                param.raw_text = merged_param
+
+            upper.value = None
+            upper.raw_text = ""
+            upper.confidence = None
+            upper.status = CellStatus.EMPTY
+            moved += 1
+
+    return moved
+
+
 def extract_table(
     job: Job,
     page_image_path: str | Path,
@@ -131,22 +367,7 @@ def extract_table(
     gemini_client: GeminiClient | None = None,
     session: Session | None = None,
 ) -> list[Cell]:
-    """Extract a full table from a single inspection page image and persist `Cell` rows.
-
-    Args:
-        job: Parent `Job` record owning the extracted cells.
-        page_image_path: Path to the cleaned page PNG image.
-        page: 1-indexed page number within the job document.
-        rules: Optional loaded rules dictionary (column headers and confidence threshold).
-        gemini_client: Optional shared `GeminiClient`; defaults to a fresh env-based client.
-        session: Optional SQLModel `Session` to persist cells into.
-
-    Returns:
-        List of persisted `Cell` rows created for the page.
-
-    Raises:
-        GeminiError: If the Gemini API call fails or returns an unexpected table structure.
-    """
+    """Extract metadata, headers, and table cells from a single page and persist `Cell` rows."""
     client = gemini_client or GeminiClient()
     prompt = build_extraction_prompt(rules)
     threshold_raw = (rules or {}).get("confidence_threshold", DEFAULT_CONFIDENCE_THRESHOLD)
@@ -177,6 +398,11 @@ def extract_table(
     rows = payload.get("rows")
     if not isinstance(rows, list):
         raise GeminiError("Gemini JSON response is missing a 'rows' list.")
+
+    metadata = _clean_metadata(payload.get("metadata"))
+    extracted_headers = _clean_headers(payload.get("headers"))
+    if metadata or extracted_headers:
+        save_page_metadata(page_image_path, metadata=metadata, headers=extracted_headers)
 
     cells: list[Cell] = []
     for row_pos, row_data in enumerate(rows):
@@ -213,6 +439,18 @@ def extract_table(
                 )
             )
 
+    effective_headers = extract_column_headers(rules) or extracted_headers
+    merged_spec_reconciled = _reconcile_merged_spec_cells(
+        cells,
+        headers=effective_headers,
+        page_image_path=Path(page_image_path),
+        threshold=threshold,
+    )
+    wrapped_param_moved = _reconcile_wrapped_parameter_continuation(
+        cells,
+        headers=effective_headers,
+    )
+
     persisted = _persist_cells(cells, session)
     duration_ms = (time.monotonic() - start) * 1000
     log_pipeline_event(
@@ -224,6 +462,10 @@ def extract_table(
         duration_ms=duration_ms,
         row_count=len(rows),
         cell_count=len(persisted),
+        header_count=len(extracted_headers),
+        metadata_keys=sorted(metadata.keys()),
+        merged_spec_reconciled=merged_spec_reconciled,
+        wrapped_param_moved=wrapped_param_moved,
     )
     return persisted
 

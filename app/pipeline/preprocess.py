@@ -19,8 +19,8 @@ from pathlib import Path
 from typing import Any
 
 import cv2
-import fitz  # PyMuPDF
 import numpy as np
+import pymupdf
 from sqlmodel import Session
 
 from app.config import PROJECT_ROOT
@@ -31,9 +31,11 @@ STAGE = "preprocess"
 logger = get_stage_logger(STAGE)
 
 DEFAULT_CLEANED_ROOT = PROJECT_ROOT / "uploads" / "cleaned"
-DEFAULT_PDF_DPI = 200
+DEFAULT_PDF_DPI = 300
 MAX_SKEW_DEGREES = 15.0
 MIN_SKEW_DEGREES = 0.25
+_CONTENT_CROP_MIN_MARGIN_RATIO = 0.05
+_CONTENT_CROP_PADDING_RATIO = 0.02
 
 
 def _load_image_unicode_safe(path: Path) -> np.ndarray:
@@ -59,7 +61,7 @@ def _save_png_unicode_safe(path: Path, image: np.ndarray) -> None:
 def _render_pdf_pages(pdf_path: Path, dpi: int = DEFAULT_PDF_DPI) -> list[np.ndarray]:
     """Render each page of a PDF document to a BGR numpy array at `dpi`."""
     pages: list[np.ndarray] = []
-    with fitz.open(str(pdf_path)) as doc:
+    with pymupdf.open(str(pdf_path)) as doc:
         if doc.page_count == 0:
             raise ValueError(f"PDF has no pages: {pdf_path}")
         for page in doc:
@@ -158,23 +160,61 @@ def _rotate_image(image: np.ndarray, angle_degrees: float) -> np.ndarray:
     )
 
 
+def _crop_to_content(gray: np.ndarray) -> np.ndarray:
+    """Trim large empty outer margins so handwritten text keeps higher resolution."""
+    height, width = gray.shape[:2]
+    # Use a gentle threshold to ignore faint scanner edge dust while preserving ink/lines.
+    _, binary = cv2.threshold(gray, 240, 255, cv2.THRESH_BINARY_INV)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+    cleaned_mask = cv2.morphologyEx(binary, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+    dilated = cv2.dilate(cleaned_mask, kernel, iterations=1)
+    coords = cv2.findNonZero(dilated)
+    if coords is None:
+        return gray
+
+    x, y, w, h = cv2.boundingRect(coords)
+    # Only crop when outer whitespace is significant (>= 5% of page on any axis)
+    # and the bounding box still represents a substantial region of the page.
+    if w < width * 0.25 or h < height * 0.15:
+        return gray
+    margin_removed_ratio = 1.0 - (w * h) / float(width * height)
+    if margin_removed_ratio < _CONTENT_CROP_MIN_MARGIN_RATIO * 2:
+        return gray
+
+    pad_x = int(width * _CONTENT_CROP_PADDING_RATIO)
+    pad_y = int(height * _CONTENT_CROP_PADDING_RATIO)
+    x1 = max(0, x - pad_x)
+    y1 = max(0, y - pad_y)
+    x2 = min(width, x + w + pad_x)
+    y2 = min(height, y + h + pad_y)
+    return gray[y1:y2, x1:x2]
+
+
 def _clean_page_array(image: np.ndarray) -> tuple[np.ndarray, float]:
-    """Run grayscale -> denoise -> CLAHE -> deskew on a single page image."""
+    """Run grayscale -> denoise -> CLAHE -> deskew -> content crop on a single page."""
     if image.ndim == 3:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     else:
         gray = image.copy()
 
-    denoised = cv2.fastNlMeansDenoising(gray, None, h=10, templateWindowSize=7, searchWindowSize=21)
+    # Use fastNlMeansDenoising for moderate sizes; bilateralFilter keeps very large
+    # 300 DPI pages fast while still reducing grain around fine handwriting.
+    pixels = gray.shape[0] * gray.shape[1]
+    if pixels > 3_000_000:
+        denoised = cv2.bilateralFilter(gray, d=5, sigmaColor=35, sigmaSpace=35)
+    else:
+        denoised = cv2.fastNlMeansDenoising(gray, None, h=10, templateWindowSize=7, searchWindowSize=21)
+
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     enhanced = clahe.apply(denoised)
 
     angle = detect_skew_angle(enhanced)
     if angle != 0.0:
-        cleaned = _rotate_image(enhanced, angle)
+        deskewed = _rotate_image(enhanced, angle)
     else:
-        cleaned = enhanced
+        deskewed = enhanced
 
+    cleaned = _crop_to_content(deskewed)
     return cleaned, angle
 
 
