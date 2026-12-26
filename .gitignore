@@ -1,0 +1,30 @@
+# Runtime artifacts & generated data
+uploads/*
+!uploads/.gitkeep
+output/*
+!output/.gitkeep
+logs/
+*.db
+*.db-shm
+*.db-wal
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Review · inspection-to-excel</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">inspection-to-excel</a>
+      <nav class="nav-links">
+        <a href="/">Upload</a>
+        <a href="/review" class="active">Review</a>
+        <a href="/docs" target="_blank" rel="noopener">API Docs</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>Job Review</h1>
+      <p class="subtitle">
+        Inspect extracted fields, submit human corrections, and record reviewer sign-off.
+      </p>
+    </section>
+
+    <section class="card">
+      <form id="job-lookup-form" class="inline-form">
+        <label for="job-id-input">Job ID</label>
+        <input id="job-id-input" type="number" min="1" placeholder="e.g. 1" required>
+        <label class="checkbox-label">
+          <input id="flagged-only" type="checkbox">
+          Flagged only
+        </label>
+        <button type="submit">Load Job</button>
+      </form>
+      <p id="review-feedback" class="feedback" role="status" aria-live="polite"></p>
+    </section>
+
+    <section id="job-summary-card" class="card hidden">
+      <h2 id="job-title">Job</h2>
+      <p id="job-meta" class="muted"></p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Row</th>
+              <th>Field</th>
+              <th>Raw Value</th>
+              <th>Second Pass</th>
+              <th>Confidence</th>
+              <th>Status</th>
+              <th>Corrected Value</th>
+            </tr>
+          </thead>
+          <tbody id="fields-body"></tbody>
+        </table>
+      </div>
+
+      <form id="review-submit-form" class="review-submit">
+        <div class="field">
+          <label for="reviewer-name">Reviewer</label>
+          <input id="reviewer-name" type="text" value="operator" required maxlength="128">
+        </div>
+        <div class="field">
+          <label for="review-note">Review note (optional)</label>
+          <input id="review-note" type="text" maxlength="1000" placeholder="Add verification comment">
+        </div>
+        <label class="checkbox-label">
+          <input id="mark-completed" type="checkbox">
+          Mark job completed
+        </label>
+        <button type="submit">Save Review</button>
+      </form>
+    </section>
+
+    <section id="review-history-card" class="card hidden">
+      <h2>Review Audit Log</h2>
+      <ul id="history-list" class="history-list"></ul>
+    </section>
+  </main>
+
+  <script src="/static/review.js" defer></script>
+</body>
+</html>

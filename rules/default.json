@@ -1,0 +1,6 @@
+{
+  "sheet_type": "default",
+  "description": "Placeholder rules definition. Replace or copy per inspection sheet type.",
+  "confidence_threshold": 0.85,
+  "fields": []
+}

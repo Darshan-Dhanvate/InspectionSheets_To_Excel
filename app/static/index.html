@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>inspection-to-excel</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">inspection-to-excel</a>
+      <nav class="nav-links">
+        <a href="/" class="active">Upload</a>
+        <a href="/review">Review</a>
+        <a href="/docs" target="_blank" rel="noopener">API Docs</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>Inspection Sheet Upload</h1>
+      <p class="subtitle">
+        Upload a scanned inspection sheet image or PDF to create a job. Pipeline extraction and
+        Excel generation stages are scaffolded and ready for implementation.
+      </p>
+      <div id="health-banner" class="status-bar" aria-live="polite">Checking service status…</div>
+    </section>
+
+    <section class="card">
+      <h2>Upload Sheet</h2>
+      <form id="upload-form" class="upload-form">
+        <div class="field">
+          <label for="file-input">Inspection file (PNG, JPG, TIFF, BMP, WEBP, or PDF)</label>
+          <input id="file-input" name="file" type="file" accept=".png,.jpg,.jpeg,.webp,.tif,.tiff,.bmp,.pdf" required>
+        </div>
+        <div class="field">
+          <label for="sheet-type">Sheet type</label>
+          <input id="sheet-type" name="sheet_type" type="text" value="default" pattern="[A-Za-z0-9_-]{1,64}" required>
+        </div>
+        <button type="submit" id="upload-button">Upload &amp; Create Job</button>
+      </form>
+      <p id="upload-message" class="feedback" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="card">
+      <div class="section-header">
+        <h2>Recent Jobs</h2>
+        <button type="button" id="refresh-jobs" class="secondary">Refresh</button>
+      </div>
+      <div class="table-wrap">
+        <table id="jobs-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Filename</th>
+              <th>Sheet Type</th>
+              <th>Status</th>
+              <th>Size</th>
+              <th>Created</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="jobs-body">
+            <tr>
+              <td colspan="7" class="muted">No jobs yet.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/upload.js" defer></script>
+</body>
+</html>
