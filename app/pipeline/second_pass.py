@@ -19,24 +19,28 @@ For each cell with status `low_confidence` or `rule_violation`:
 from __future__ import annotations
 
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
 
+import cv2
 from sqlmodel import Session, select
 
 from app.config import PROJECT_ROOT
 from app.logging_config import get_stage_logger, log_pipeline_event
 from app.models import Cell, CellStatus, Job
-from app.pipeline.gemini_reader import load_page_metadata
+from app.pipeline.gemini_reader import is_header_date_cell, load_page_metadata
 from app.pipeline.grid_utils import (
     build_merged_cell_spans,
     detect_grid_bands as _detect_grid_bands,
+    detect_spec_columns,
     load_image_unicode_safe as _load_image_unicode_safe,
     map_column_band as _map_column_band,
     save_png_unicode_safe as _save_png_unicode_safe,
     to_grayscale as _to_grayscale,
     values_match as _values_match,
+    values_match_strict,
 )
 from app.pipeline.validator import (
     _index_column_rules,
@@ -52,6 +56,8 @@ logger = get_stage_logger(STAGE)
 DEFAULT_CROPS_ROOT = PROJECT_ROOT / "uploads" / "crops"
 HIGH_CONFIDENCE_AUTO_OK = 0.95
 FLAGGED_STATUSES = {CellStatus.LOW_CONFIDENCE, CellStatus.RULE_VIOLATION}
+_SYMBOLS_ALWAYS_RECHECK = ("+", "±", "°")
+_HAS_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 
 SINGLE_CELL_PROMPT = (
     "This cropped image shows a single cell from a scanned inspection sheet table "
@@ -60,6 +66,101 @@ SINGLE_CELL_PROMPT = (
     "Use null for value if the cell is empty. Preserve exact decimal places. "
     "Output ONLY valid JSON."
 )
+
+DATE_RECHECK_PROMPT = (
+    "This high-zoom cropped image shows the Date area in the top-right header of a scanned "
+    "inspection report, INCLUDING any digits written just outside the right edge of the Date box. "
+    "Read the COMPLETE date (for example DD/MM/YY or DD/MM/YYYY) very carefully — distinguish "
+    "similar handwritten digits closely (1 vs 6, 4 vs 6, 2 vs 3, 0 vs 6, 5 vs 6). "
+    'Return JSON: {"value": "...", "raw_text": "...", "confidence": <float 0.0-1.0>}. '
+    "Use null for value if completely blank. Output ONLY valid JSON."
+)
+
+SPEC_LIMIT_PROMPT = (
+    "This high-zoom cropped image shows a single printed specification limit cell from an "
+    "inspection report. Read every digit, decimal point, degree symbol (°), and text carefully "
+    "(distinguish 5 vs 6, 3 vs 8, 0 vs 8, 1 vs 7). "
+    'Return JSON: {"value": "...", "raw_text": "...", "confidence": <float 0.0-1.0>}. '
+    "Preserve exact decimal places and symbols. Use null for value if blank. Output ONLY valid JSON."
+)
+
+SYMBOL_TEXT_PROMPT = (
+    "This high-zoom cropped image shows a cell from an inspection report containing technical "
+    "symbols (+, -, ±, °). Transcribe the text EXACTLY, paying extreme attention to every sign "
+    "(do NOT confuse '+' with '-' or '±', and preserve '°' and decimal points like '2.0°'). "
+    'Return JSON: {"value": "...", "raw_text": "...", "confidence": <float 0.0-1.0>}. '
+    "Use null for value if blank. Output ONLY valid JSON."
+)
+
+
+def cell_has_checkable_symbol(value: str | None) -> bool:
+    """Return True if text contains +, ±, °, or '-' alongside letters/digits (skipping bare '-')."""
+    text = (value or "").strip()
+    if not text or text == "-" or text == "--":
+        return False
+    if any(sym in text for sym in _SYMBOLS_ALWAYS_RECHECK):
+        return True
+    if "-" in text and _HAS_ALNUM_RE.search(text):
+        return True
+    return False
+
+
+def _upscale_crop(crop, upscale: float):
+    if upscale <= 1.0 or crop.size == 0:
+        return crop
+    h, w = crop.shape[:2]
+    new_w = max(1, int(round(w * upscale)))
+    new_h = max(1, int(round(h * upscale)))
+    return cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+
+
+def crop_header_date_region(
+    page_image_path: Path,
+    *,
+    total_rows: int,
+    total_cols: int,
+    output_path: Path,
+    upscale: float = 2.5,
+) -> Path:
+    """Crop the top-right Date header region at high zoom, including writing outside the box."""
+    image = _load_image_unicode_safe(page_image_path)
+    detected = _detect_grid_bands(image, max(1, total_rows), max(1, total_cols))
+    work_img = detected[0] if detected is not None else image
+    height, width = work_img.shape[:2]
+
+    # Locate the top border on the right side (handles slightly bowed report headers
+    # where full-width line projection can miss the very top box edge).
+    gray = _to_grayscale(work_img)
+    table_top = detected[1][0][0] if (detected is not None and detected[1]) else int(height * 0.25)
+    rx1 = max(0, int(round(width * 0.78)))
+    search_bot = max(60, min(height, int(round(table_top * 0.75))))
+
+    binary = cv2.adaptiveThreshold(
+        gray[:search_bot, rx1:width], 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 10
+    )
+    rw = max(1, width - rx1)
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, rw // 6), 1))
+    h_mask = cv2.morphologyEx(
+        cv2.dilate(binary, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 2))),
+        cv2.MORPH_OPEN,
+        h_kernel,
+    )
+    ys = [int(y) for y in (h_mask > 0).sum(axis=1).nonzero()[0] if (h_mask[y] > 0).sum() > 0.35 * rw]
+    if ys:
+        header_top = max(0, ys[0])
+        y1 = max(0, header_top - 12)
+        y2 = min(height, max(y1 + 75, int(round(table_top * 0.62))))
+    else:
+        y1 = 0
+        y2 = min(height, max(100, int(round(table_top * 0.62))))
+
+    # Extend all the way to the right image edge (x2 = width) so digits written
+    # just outside the right border of the Date box are never clipped.
+    x1 = max(0, int(round(width * 0.80)))
+    x2 = width
+    crop = _upscale_crop(work_img[y1:y2, x1:x2], upscale)
+    _save_png_unicode_safe(output_path, crop)
+    return output_path
 
 
 def resolve_page_image_path(job: Job, page: int) -> Path | None:
@@ -144,6 +245,7 @@ def crop_cell_region(
     output_path: Path,
     padding_ratio: float = 0.25,
     col_span: tuple[int, int] | None = None,
+    upscale: float = 1.0,
 ) -> Path:
     """Crop a single cell region (or merged `col_span`) using detected table grid lines."""
     image = _load_image_unicode_safe(page_image_path)
@@ -185,7 +287,7 @@ def crop_cell_region(
         )
         crop = image[by1:by2, bx1:max(bx1 + 1, bx2)]
 
-    _save_png_unicode_safe(output_path, crop)
+    _save_png_unicode_safe(output_path, _upscale_crop(crop, upscale))
     return output_path
 
 
@@ -233,9 +335,13 @@ def _run_recheck(
 
     page_dims: dict[int, tuple[int, int]] = {}
     for cell in all_cells:
+        if cell.row_index < 0:
+            continue
         max_r, max_c = page_dims.get(cell.page, (0, 0))
         page_dims[cell.page] = (max(max_r, cell.row_index + 1), max(max_c, cell.col_index + 1))
 
+    page_headers_map: dict[int, list[str]] = {}
+    page_spec_cols: dict[int, set[int]] = {}
     page_spans: dict[int, dict[tuple[int, int], tuple[int, int]]] = {}
     for page_num, (t_rows, t_cols) in page_dims.items():
         page_path = resolve_page_image_path(job, page_num)
@@ -247,26 +353,53 @@ def _run_recheck(
             raw_hdrs = loaded_rules.get("column_headers") or loaded_rules.get("headers")
             if isinstance(raw_hdrs, list):
                 hdrs = raw_hdrs
-        if hdrs:
+        cleaned_hdrs = [str(h).strip() for h in hdrs]
+        page_headers_map[page_num] = cleaned_hdrs
+        if cleaned_hdrs:
+            upper_col, lower_col, _ = detect_spec_columns(cleaned_hdrs)
+            spec_set: set[int] = set()
+            if upper_col is not None:
+                spec_set.add(upper_col)
+            if lower_col is not None:
+                spec_set.add(lower_col)
+            page_spec_cols[page_num] = spec_set
             page_spans[page_num] = build_merged_cell_spans(
                 page_path,
-                headers=[str(h).strip() for h in hdrs],
+                headers=cleaned_hdrs,
                 total_rows=t_rows,
-                total_cols=max(t_cols, len(hdrs)),
+                total_cols=max(t_cols, len(cleaned_hdrs)),
             )
 
-    flagged = [c for c in all_cells if c.status in FLAGGED_STATUSES and not c.reviewed]
+    # Deduplicated targets:
+    # 1. Originally flagged cells (low_confidence / rule_violation)
+    # 2. Header Date cells (always re-read at high zoom & always sent to review)
+    # 3. Printed spec limit cells (Upper / Lower)
+    # 4. Cells containing technical symbols (+, -, ±, °; bare '-' dashes skipped)
+    targets: list[tuple[Cell, str]] = []
+    for cell in all_cells:
+        if cell.reviewed:
+            continue
+        if is_header_date_cell(cell):
+            targets.append((cell, "date"))
+        elif cell.status in FLAGGED_STATUSES:
+            targets.append((cell, "flagged"))
+        elif cell.row_index >= 0 and (cell.value or "").strip():
+            if cell.col_index in page_spec_cols.get(cell.page, set()):
+                targets.append((cell, "spec"))
+            elif cell_has_checkable_symbol(cell.value):
+                targets.append((cell, "symbol"))
+
     log_pipeline_event(
         logger,
         STAGE,
         "start",
         job_id=job.id,
-        flagged_count=len(flagged),
+        flagged_count=len(targets),
         model=client.model,
     )
 
     updated: list[Cell] = []
-    for cell in flagged:
+    for cell, reason in targets:
         page_path = resolve_page_image_path(job, cell.page)
         if page_path is None:
             log_pipeline_event(
@@ -281,21 +414,39 @@ def _run_recheck(
             continue
 
         total_rows, total_cols = page_dims.get(cell.page, (1, 1))
-        col_span = page_spans.get(cell.page, {}).get((cell.row_index, cell.col_index))
         crop_path = job_crops_dir / f"{cell.id}.png"
-        crop_cell_region(
-            page_path,
-            row_index=cell.row_index,
-            col_index=cell.col_index,
-            total_rows=total_rows,
-            total_cols=total_cols,
-            output_path=crop_path,
-            col_span=col_span,
-        )
+        if reason == "date":
+            crop_header_date_region(
+                page_path,
+                total_rows=total_rows,
+                total_cols=total_cols,
+                output_path=crop_path,
+                upscale=2.5,
+            )
+            prompt = DATE_RECHECK_PROMPT
+        else:
+            col_span = page_spans.get(cell.page, {}).get((cell.row_index, cell.col_index))
+            use_zoom = reason in {"spec", "symbol"} or cell_has_checkable_symbol(cell.value)
+            crop_cell_region(
+                page_path,
+                row_index=cell.row_index,
+                col_index=cell.col_index,
+                total_rows=total_rows,
+                total_cols=total_cols,
+                output_path=crop_path,
+                col_span=col_span,
+                upscale=2.5 if use_zoom else 1.0,
+            )
+            if reason == "symbol" or cell_has_checkable_symbol(cell.value):
+                prompt = SYMBOL_TEXT_PROMPT
+            elif reason == "spec":
+                prompt = SPEC_LIMIT_PROMPT
+            else:
+                prompt = SINGLE_CELL_PROMPT
 
         try:
             response = client.generate_json(
-                SINGLE_CELL_PROMPT,
+                prompt,
                 str(crop_path),
                 job_id=job.id,
                 stage=STAGE,
@@ -317,28 +468,38 @@ def _run_recheck(
         second_conf = _normalize_confidence(response.get("confidence"))
 
         cell.second_pass_value = second_value
-        matches_first = _values_match(cell.value, second_value)
-
-        col_rule = col_rules.get(cell.col_index)
-        row_bounds = row_bounds_map.get(cell.id)
-        first_in_limits = is_value_within_limits(
-            cell, cell.value, col_rule=col_rule, row_bounds=row_bounds
-        )
-        second_in_limits = is_value_within_limits(
-            cell, second_value, col_rule=col_rule, row_bounds=row_bounds
+        use_strict = reason in {"date", "spec", "symbol"} or cell_has_checkable_symbol(cell.value) or cell_has_checkable_symbol(second_value)
+        matches_first = (
+            values_match_strict(cell.value, second_value)
+            if use_strict
+            else _values_match(cell.value, second_value)
         )
 
         # Safety invariants:
         # 1. Never overwrite `cell.value`.
-        # 2. If the two reads differ OR either reading violates limits, keep both and
+        # 2. Header Date ALWAYS stays flagged for human review.
+        # 3. If the two reads differ OR either reading violates limits, keep both and
         #    keep the cell flagged for human review (never silently mark "ok").
-        # 3. Never clear a rule_violation automatically.
-        if not second_in_limits or not first_in_limits or cell.status == CellStatus.RULE_VIOLATION:
-            cell.status = CellStatus.RULE_VIOLATION
-        elif not matches_first:
+        # 4. Never clear a rule_violation automatically.
+        if reason == "date":
             cell.status = CellStatus.LOW_CONFIDENCE
+            first_in_limits = True
+            second_in_limits = True
         else:
-            cell.status = CellStatus.OK
+            col_rule = col_rules.get(cell.col_index)
+            row_bounds = row_bounds_map.get(cell.id)
+            first_in_limits = is_value_within_limits(
+                cell, cell.value, col_rule=col_rule, row_bounds=row_bounds
+            )
+            second_in_limits = is_value_within_limits(
+                cell, second_value, col_rule=col_rule, row_bounds=row_bounds
+            )
+            if not second_in_limits or not first_in_limits or cell.status == CellStatus.RULE_VIOLATION:
+                cell.status = CellStatus.RULE_VIOLATION
+            elif not matches_first:
+                cell.status = CellStatus.LOW_CONFIDENCE
+            else:
+                cell.status = CellStatus.OK
 
         session.add(cell)
         updated.append(cell)
@@ -349,6 +510,7 @@ def _run_recheck(
             "cell_rechecked",
             job_id=job.id,
             cell_id=cell.id,
+            reason=reason,
             matches_first=matches_first,
             first_in_limits=first_in_limits,
             second_in_limits=second_in_limits,

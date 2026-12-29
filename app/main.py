@@ -112,16 +112,14 @@ def run_job_pipeline(
             log_pipeline_event(logger, "pipeline", "stage_enter", job_id=job_id, target_stage="validator")
             counts = validator.validate(job, rules=rules, session=session)
 
-            # Stage 4: Second-pass verification for flagged cells
-            flagged_total = counts.get("low_confidence", 0) + counts.get("rule_violation", 0)
-            if flagged_total > 0:
-                log_pipeline_event(logger, "pipeline", "stage_enter", job_id=job_id, target_stage="second_pass")
-                second_pass.recheck_flagged(
-                    job,
-                    gemini_client=gemini_client,
-                    session=session,
-                    crops_root=settings.upload_dir / "crops",
-                )
+            # Stage 4: Second-pass verification (flagged cells + header Date + spec limits + symbols)
+            log_pipeline_event(logger, "pipeline", "stage_enter", job_id=job_id, target_stage="second_pass")
+            second_pass.recheck_flagged(
+                job,
+                gemini_client=gemini_client,
+                session=session,
+                crops_root=settings.upload_dir / "crops",
+            )
 
             # Re-evaluate remaining flagged cells after second pass.
             from sqlmodel import select

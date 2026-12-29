@@ -369,3 +369,101 @@ def test_export_job_merges_spec_upper_and_lower_cells_from_grid_image(
     assert ws.cell(2, 3).alignment.horizontal == "center"
     assert "C3:D3" not in merged_ranges
     wb.close()
+
+
+def test_export_job_applies_vertical_merge_for_spanning_item_and_bno_cells(
+    session: Session,
+    tmp_path: Path,
+) -> None:
+    """Missing horizontal borders in Item / B NO columns produce vertical Excel merges."""
+    import cv2
+    import numpy as np
+
+    from app.pipeline.gemini_reader import save_page_metadata
+
+    width, height = 900, 380
+    img = np.full((height, width, 3), 255, dtype=np.uint8)
+    # 1 header (40..100) + 3 data rows (100..180, 180..260, 260..340)
+    y_lines = [40, 100, 180, 260, 340]
+    x_lines = [40, 120, 200, 500, 680, 860]
+    for x in x_lines:
+        cv2.line(img, (x, y_lines[0]), (x, y_lines[-1]), (0, 0, 0), 2)
+    # Header top/bottom and final row bottom span full width
+    cv2.line(img, (x_lines[0], y_lines[0]), (x_lines[-1], y_lines[0]), (0, 0, 0), 2)
+    cv2.line(img, (x_lines[0], y_lines[1]), (x_lines[-1], y_lines[1]), (0, 0, 0), 2)
+    cv2.line(img, (x_lines[0], y_lines[4]), (x_lines[-1], y_lines[4]), (0, 0, 0), 2)
+    # Border between row 0 and row 1 spans full width
+    cv2.line(img, (x_lines[0], y_lines[2]), (x_lines[-1], y_lines[2]), (0, 0, 0), 2)
+    # Border between row 1 and row 2 (y=260) is OMITTED in cols 0 & 1 (Item, B NO) ONLY!
+    cv2.line(img, (x_lines[2], y_lines[3]), (x_lines[-1], y_lines[3]), (0, 0, 0), 2)
+
+    cleaned_page = tmp_path / "cleaned" / "page_1.png"
+    cleaned_page.parent.mkdir(parents=True, exist_ok=True)
+    assert cv2.imwrite(str(cleaned_page), img)
+    save_page_metadata(
+        cleaned_page,
+        metadata={"Date": "22/08/24"},
+        headers=["Item", "B NO", "Parameters", "Spec Upper", "Spec Lower"],
+    )
+
+    job = Job(
+        template_name="vmerge_test",
+        source_file=str(cleaned_page),
+        cleaned_file=str(cleaned_page),
+        page_count=1,
+    )
+    session.add(job)
+    session.commit()
+    session.refresh(job)
+
+    cells = [
+        # Header Date cell flagged with second pass
+        Cell(
+            job_id=job.id,
+            page=1,
+            row_index=-1,
+            col_index=0,
+            value="22/08/24",
+            second_pass_value="22/08/26",
+            status=CellStatus.LOW_CONFIDENCE,
+        ),
+        Cell(job_id=job.id, page=1, row_index=0, col_index=0, value="2", status=CellStatus.OK),
+        Cell(job_id=job.id, page=1, row_index=0, col_index=1, value="2", status=CellStatus.OK),
+        Cell(job_id=job.id, page=1, row_index=0, col_index=2, value="Drill depth", status=CellStatus.OK),
+        # Item 3 spans row 1 and row 2 vertically
+        Cell(job_id=job.id, page=1, row_index=1, col_index=0, value="3", status=CellStatus.OK),
+        Cell(job_id=job.id, page=1, row_index=1, col_index=1, value="3", status=CellStatus.OK),
+        Cell(job_id=job.id, page=1, row_index=1, col_index=2, value="Chamfer width", status=CellStatus.OK),
+        Cell(job_id=job.id, page=1, row_index=2, col_index=0, value=None, status=CellStatus.EMPTY),
+        Cell(job_id=job.id, page=1, row_index=2, col_index=1, value=None, status=CellStatus.EMPTY),
+        Cell(job_id=job.id, page=1, row_index=2, col_index=2, value="Chamfer Angle", status=CellStatus.OK),
+        Cell(
+            job_id=job.id,
+            page=1,
+            row_index=2,
+            col_index=3,
+            value="45.0°",
+            second_pass_value="46.0°",
+            status=CellStatus.LOW_CONFIDENCE,
+        ),
+    ]
+    session.add_all(cells)
+    session.commit()
+
+    xlsx_path = excel_writer.export_job(job, output_dir=tmp_path / "output", rules={}, session=session)
+    wb = load_workbook(str(xlsx_path))
+    ws = wb["Page 1"]
+    merged_ranges = {str(rng) for rng in ws.merged_cells.ranges}
+    # Row 1 = Date metadata, Row 2 = blank, Row 3 = header, Row 4 = row 0, Row 5 = row 1, Row 6 = row 2
+    assert "A5:A6" in merged_ranges
+    assert "B5:B6" in merged_ranges
+    assert ws.cell(5, 1).value == "3"
+    assert ws.cell(5, 1).alignment.vertical == "center"
+    assert ws.cell(1, 2).value == "22/08/24"
+    assert ws.cell(1, 2).fill.start_color.rgb == "00FFF59D"
+
+    flagged_ws = wb["Flagged"]
+    flagged_rows = [flagged_ws.cell(r, 1).value for r in range(2, flagged_ws.max_row + 1)]
+    assert "Header: Date" in flagged_rows
+    assert 2 in flagged_rows
+    wb.close()

@@ -277,6 +277,41 @@ def test_extract_table_moves_unclosed_paren_continuation_back_into_parameter(
     assert stored[(1, 2)].value == "M8 x 1.0 - 6H"
 
 
+def test_extract_table_creates_reviewable_header_date_cell(
+    session: Session,
+    tmp_path: Path,
+) -> None:
+    """Extracted metadata Date becomes a row_index=-1 Cell always flagged for human review."""
+    job = Job(template_name="header_date", source_file=str(tmp_path / "page_1.png"))
+    session.add(job)
+    session.commit()
+    session.refresh(job)
+
+    mock_client = MagicMock(spec=GeminiClient)
+    mock_client.model = "gemini-3.5-flash-lite"
+    mock_client.generate_json.return_value = {
+        "metadata": {"Date": "10/07/21", "Part No": "146079"},
+        "headers": ["Item", "Parameter"],
+        "rows": [
+            {
+                "row_index": 0,
+                "cells": [
+                    {"col_index": 0, "value": "1", "raw_text": "1", "confidence": 0.99},
+                    {"col_index": 1, "value": "Dim", "raw_text": "Dim", "confidence": 0.98},
+                ],
+            }
+        ],
+    }
+
+    extract_table(job, tmp_path / "page_1.png", page=1, gemini_client=mock_client, session=session)
+    date_cells = session.exec(
+        select(Cell).where(Cell.job_id == job.id, Cell.row_index == -1)
+    ).all()
+    assert len(date_cells) == 1
+    assert date_cells[0].value == "10/07/21"
+    assert date_cells[0].status == CellStatus.LOW_CONFIDENCE
+
+
 @pytest.mark.skip(reason="Manual live test: set GEMINI_API_KEY and place images in sample_images/")
 def test_extract_table_live_sample_images(session: Session) -> None:
     sample_dir = Path("sample_images")

@@ -25,6 +25,13 @@ STAGE = "gemini_reader"
 logger = get_stage_logger(STAGE)
 
 DEFAULT_CONFIDENCE_THRESHOLD = 0.85
+HEADER_DATE_ROW_INDEX = -1
+HEADER_DATE_COL_INDEX = 0
+
+
+def is_header_date_cell(cell: Cell) -> bool:
+    """Return True if `cell` represents the extracted document header Date field."""
+    return cell.row_index == HEADER_DATE_ROW_INDEX and cell.col_index == HEADER_DATE_COL_INDEX
 
 # Tunable extraction prompt kept as a module-level constant.
 # Deliberately avoids giving a fixed example confidence like "0.95" so the model
@@ -239,14 +246,15 @@ def _reconcile_merged_spec_cells(
     threshold: float,
 ) -> int:
     """Collapse split Upper+Lower entries back into Upper when the physical divider is absent."""
-    if not cells or not headers:
+    data_cells = [c for c in cells if c.row_index >= 0]
+    if not data_cells or not headers:
         return 0
     upper_col, lower_col, _ = detect_spec_columns(headers)
     if upper_col is None or lower_col is None or lower_col != upper_col + 1:
         return 0
 
-    total_rows = max(c.row_index for c in cells) + 1
-    total_cols = max(len(headers), max(c.col_index for c in cells) + 1)
+    total_rows = max(c.row_index for c in data_cells) + 1
+    total_cols = max(len(headers), max(c.col_index for c in data_cells) + 1)
     merged_rows = detect_merged_column_pair_rows(
         page_image_path,
         total_rows=total_rows,
@@ -257,7 +265,7 @@ def _reconcile_merged_spec_cells(
     if not merged_rows:
         return 0
 
-    by_row_col: dict[tuple[int, int], Cell] = {(c.row_index, c.col_index): c for c in cells}
+    by_row_col: dict[tuple[int, int], Cell] = {(c.row_index, c.col_index): c for c in data_cells}
     reconciled = 0
     for row_idx in sorted(merged_rows):
         upper = by_row_col.get((row_idx, upper_col))
@@ -303,15 +311,16 @@ def _reconcile_merged_spec_cells(
 
 def _reconcile_wrapped_parameter_continuation(cells: list[Cell], *, headers: list[str]) -> int:
     """Move an unmatched opening-paren continuation from Spec Upper back into Parameter."""
-    if not cells or not headers:
+    data_cells = [c for c in cells if c.row_index >= 0]
+    if not data_cells or not headers:
         return 0
     upper_col, lower_col, _ = detect_spec_columns(headers)
     if upper_col is None or upper_col <= 0:
         return 0
     param_col = upper_col - 1
 
-    by_row_col: dict[tuple[int, int], Cell] = {(c.row_index, c.col_index): c for c in cells}
-    row_indices = sorted({c.row_index for c in cells})
+    by_row_col: dict[tuple[int, int], Cell] = {(c.row_index, c.col_index): c for c in data_cells}
+    row_indices = sorted({c.row_index for c in data_cells})
     moved = 0
 
     for row_idx in row_indices:
@@ -450,6 +459,27 @@ def extract_table(
         cells,
         headers=effective_headers,
     )
+
+    # Track header Date as a real reviewable Cell so it receives a zoomed second read,
+    # always goes to human review, and appears on the Flagged sheet.
+    date_value: str | None = None
+    for meta_key, meta_val in metadata.items():
+        if meta_key.strip().lower() == "date" and str(meta_val).strip():
+            date_value = str(meta_val).strip()
+            break
+    if date_value is not None:
+        cells.append(
+            Cell(
+                job_id=job.id,
+                page=page,
+                row_index=HEADER_DATE_ROW_INDEX,
+                col_index=HEADER_DATE_COL_INDEX,
+                value=date_value,
+                raw_text=date_value,
+                confidence=None,
+                status=CellStatus.LOW_CONFIDENCE,
+            )
+        )
 
     persisted = _persist_cells(cells, session)
     duration_ms = (time.monotonic() - start) * 1000

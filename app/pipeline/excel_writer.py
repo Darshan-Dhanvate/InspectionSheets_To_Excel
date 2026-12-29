@@ -29,10 +29,15 @@ from sqlmodel import Session, select
 from app.config import PROJECT_ROOT
 from app.logging_config import get_stage_logger, log_pipeline_event
 from app.models import AuditLog, Cell, CellStatus, Job
-from app.pipeline.gemini_reader import extract_column_headers, load_page_metadata
+from app.pipeline.gemini_reader import (
+    extract_column_headers,
+    is_header_date_cell,
+    load_page_metadata,
+)
 from app.pipeline.grid_utils import (
     detect_merged_column_pair_rows,
     detect_merged_sample_rows,
+    detect_vertical_merge_groups,
 )
 from app.pipeline.validator import _detect_spec_columns, load_rules_for_job
 
@@ -115,15 +120,33 @@ def _write_page_sheet(
     metadata: dict[str, str] | None = None,
     page_image_path: Path | None = None,
 ) -> None:
+    header_date_cell = next((c for c in page_cells if is_header_date_cell(c)), None)
+    data_cells = [c for c in page_cells if c.row_index >= 0]
+
     row_offset = 1
     if metadata:
         for meta_key, meta_val in metadata.items():
             key_cell = ws.cell(row=row_offset, column=1, value=meta_key)
             key_cell.font = _HEADER_FONT
             key_cell.fill = _HEADER_FILL
-            ws.cell(row=row_offset, column=2, value=meta_val)
+            if header_date_cell is not None and meta_key.strip().lower() == "date":
+                val_cell = ws.cell(row=row_offset, column=2, value=resolve_cell_value(header_date_cell))
+                if header_date_cell.status in FLAGGED_STATUSES and not header_date_cell.reviewed:
+                    val_cell.fill = _FLAGGED_FILL
+                    val_cell.comment = _build_flagged_comment(header_date_cell)
+            else:
+                ws.cell(row=row_offset, column=2, value=meta_val)
             row_offset += 1
         row_offset += 1  # Blank spacer row between metadata block and table
+    elif header_date_cell is not None:
+        key_cell = ws.cell(row=row_offset, column=1, value="Date")
+        key_cell.font = _HEADER_FONT
+        key_cell.fill = _HEADER_FILL
+        val_cell = ws.cell(row=row_offset, column=2, value=resolve_cell_value(header_date_cell))
+        if header_date_cell.status in FLAGGED_STATUSES and not header_date_cell.reviewed:
+            val_cell.fill = _FLAGGED_FILL
+            val_cell.comment = _build_flagged_comment(header_date_cell)
+        row_offset += 2
 
     if headers:
         for col_idx, header in enumerate(headers, start=1):
@@ -136,10 +159,11 @@ def _write_page_sheet(
     merged_rows: set[int] = set()
     spec_span: tuple[int, int] | None = None
     merged_spec_rows: set[int] = set()
-    if page_cells and headers:
+    vertical_merges: list[tuple[int, int, int]] = []
+    if data_cells and headers:
         upper_col, lower_col, sample_cols = _detect_spec_columns(headers)
-        total_rows = max(c.row_index for c in page_cells) + 1
-        total_cols = max(len(headers), max(c.col_index for c in page_cells) + 1)
+        total_rows = max(c.row_index for c in data_cells) + 1
+        total_cols = max(len(headers), max(c.col_index for c in data_cells) + 1)
 
         if upper_col is not None and lower_col is not None and lower_col == upper_col + 1:
             spec_detected = detect_merged_column_pair_rows(
@@ -167,8 +191,24 @@ def _write_page_sheet(
                 sample_span = (s_start, s_end)
                 merged_rows = detected
 
+        # Detect vertical merges in leading ID columns (before Parameter/Parameters).
+        lead_cols: list[int] = []
+        for idx, hdr in enumerate(headers):
+            low = (hdr or "").strip().lower()
+            if "parameter" in low or "spec" in low or "method" in low:
+                break
+            lead_cols.append(idx)
+        if not lead_cols:
+            lead_cols = [0] if total_cols >= 1 else []
+        vertical_merges = detect_vertical_merge_groups(
+            page_image_path,
+            total_rows=total_rows,
+            total_cols=total_cols,
+            cols_to_check=lead_cols,
+        )
+
     cells_by_row: dict[int, list[Cell]] = {}
-    for cell in page_cells:
+    for cell in data_cells:
         cells_by_row.setdefault(cell.row_index, []).append(cell)
 
     for row_index, row_cells in sorted(cells_by_row.items()):
@@ -253,6 +293,33 @@ def _write_page_sheet(
                 end_column=end_col_xl,
             )
 
+    # Apply vertical merges (e.g. Item / B NO spanning two sub-rows) when the group
+    # contains exactly one non-empty value.
+    cells_by_rc = {(c.row_index, c.col_index): c for c in data_cells}
+    for v_col, r_start, r_end in vertical_merges:
+        group_cells = [
+            cells_by_rc[(r, v_col)]
+            for r in range(r_start, r_end + 1)
+            if (r, v_col) in cells_by_rc and (resolve_cell_value(cells_by_rc[(r, v_col)]) or "").strip()
+        ]
+        if len(group_cells) != 1:
+            continue
+        anchor = group_cells[0]
+        start_xl_row = r_start + row_offset
+        end_xl_row = r_end + row_offset
+        xl_col = v_col + 1
+        anchor_xl = ws.cell(row=start_xl_row, column=xl_col, value=resolve_cell_value(anchor))
+        anchor_xl.alignment = _MERGED_CENTER_ALIGN
+        if anchor.status in FLAGGED_STATUSES and not anchor.reviewed:
+            anchor_xl.fill = _FLAGGED_FILL
+            anchor_xl.comment = _build_flagged_comment(anchor)
+        ws.merge_cells(
+            start_row=start_xl_row,
+            start_column=xl_col,
+            end_row=end_xl_row,
+            end_column=xl_col,
+        )
+
     _auto_size_columns(ws)
 
 
@@ -267,8 +334,10 @@ def _write_flagged_sheet(ws, cells: list[Cell]) -> None:
         c for c in cells if c.status in FLAGGED_STATUSES or c.reviewed
     ]
     for row_num, cell in enumerate(flagged_or_reviewed, start=2):
-        ws.cell(row=row_num, column=1, value=cell.row_index)
-        ws.cell(row=row_num, column=2, value=cell.col_index)
+        row_label: int | str = "Header: Date" if is_header_date_cell(cell) else cell.row_index
+        col_label: int | str = "Header" if is_header_date_cell(cell) else cell.col_index
+        ws.cell(row=row_num, column=1, value=row_label)
+        ws.cell(row=row_num, column=2, value=col_label)
         ws.cell(row=row_num, column=3, value=resolve_cell_value(cell))
         ws.cell(row=row_num, column=4, value=cell.status.value)
         ws.cell(row=row_num, column=5, value=cell.reviewed_by or "")

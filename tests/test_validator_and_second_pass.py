@@ -347,6 +347,7 @@ def test_crop_cell_region_detects_tilted_variable_grid_with_headers_and_notes(tm
     assert (center_patch < 80).sum() > 200
 
 
+
 def test_second_pass_keeps_both_reads_and_flags_on_conflict_or_out_of_limits(
     session: Session,
     tmp_path: Path,
@@ -705,4 +706,275 @@ def test_crop_cell_region_merges_sheared_vertical_line_clusters(tmp_path: Path) 
     ch, cw = crop.shape
     center_patch = crop[ch // 4 : (3 * ch) // 4, cw // 4 : (3 * cw) // 4]
     assert (center_patch < 80).sum() > 200
+
+
+def test_detect_grid_bands_skips_full_width_section_divider_and_outer_margin(tmp_path: Path) -> None:
+    """Section-divider bars ('Notes') and outer margin strips must not shift row/column bands."""
+    from app.pipeline.grid_utils import detect_grid_bands
+
+    width, height = 1200, 720
+    img = np.full((height, width, 3), 255, dtype=np.uint8)
+    # 1 header (50..120), 3 data rows (120..180, 180..240, 240..300),
+    # 1 full-width divider bar with NO internal vertical lines (300..348, h=48 vs 60 -> 0.80 * median!),
+    # 3 more data rows (348..408, 408..468, 468..528) => 6 real data rows total.
+    y_lines = [50, 120, 180, 240, 300, 348, 408, 468, 528]
+    # 6 real cols (50..1050) + 1 phantom right scan-border line at x=1130 (no horizontal lines past 1050!)
+    x_lines = [50, 160, 380, 560, 740, 900, 1050]
+
+    for y in y_lines:
+        cv2.line(img, (x_lines[0], y), (x_lines[-1], y), (0, 0, 0), 2)
+    # Outer left/right borders run full height
+    cv2.line(img, (x_lines[0], y_lines[0]), (x_lines[0], y_lines[-1]), (0, 0, 0), 2)
+    cv2.line(img, (x_lines[-1], y_lines[0]), (x_lines[-1], y_lines[-1]), (0, 0, 0), 2)
+    # Phantom outer scan-edge line outside the table (no horizontal lines cross 1050..1130!)
+    cv2.line(img, (1130, y_lines[0]), (1130, y_lines[-1]), (0, 0, 0), 2)
+    # Internal vertical dividers drawn on header + top 3 rows + bottom 3 rows ONLY (skipped in divider bar y=300..348!)
+    for x in x_lines[1:-1]:
+        cv2.line(img, (x, y_lines[0]), (x, 300), (0, 0, 0), 2)
+        cv2.line(img, (x, 348), (x, y_lines[-1]), (0, 0, 0), 2)
+
+    # Mark row 0, col 5 (rightmost real cell) to verify neither row nor col shifted!
+    cv2.putText(img, "ok", (945, 160), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 2)
+
+    page_path = tmp_path / "divider_and_margin.png"
+    assert cv2.imwrite(str(page_path), img)
+
+    detected = detect_grid_bands(img, total_rows=6, total_cols=6)
+    assert detected is not None
+    _, row_bands, col_bands = detected
+    assert len(row_bands) == 6
+    # Top data row MUST be y=120..180 (not dropped!) and divider bar (300..348) skipped!
+    assert row_bands[0][0] <= 125 and row_bands[0][1] <= 185
+    assert all(not (y1 >= 295 and y2 <= 355) for y1, y2 in row_bands)
+    # Trailing phantom outer margin (1050..1130) MUST be trimmed!
+    assert len(col_bands) == 6
+    assert col_bands[-1][1] <= 1058
+
+
+def test_find_blank_ink_cells_aborts_on_runaway_misalignment_ratio(tmp_path: Path) -> None:
+    """If >30% of claimed non-empty cells appear blank (>=12 cells), abort rather than spamming flags."""
+    from app.pipeline.grid_utils import find_blank_ink_cells
+
+    width, height = 800, 420
+    img = np.full((height, width, 3), 255, dtype=np.uint8)
+    y_lines = [40, 100, 160, 220, 280, 340]
+    x_lines = [40, 220, 400, 580, 760]
+    for y in y_lines:
+        cv2.line(img, (x_lines[0], y), (x_lines[-1], y), (0, 0, 0), 2)
+    for x in x_lines:
+        cv2.line(img, (x, y_lines[0]), (x, y_lines[-1]), (0, 0, 0), 2)
+    # Draw ink ONLY on row 0 (4 cells); rows 1..3 (12 cells) are completely blank (75% blank!).
+    for col_idx in range(4):
+        cx = (x_lines[col_idx] + x_lines[col_idx + 1]) // 2 - 15
+        cv2.putText(img, "12", (cx, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+
+    page_path = tmp_path / "misaligned.png"
+    assert cv2.imwrite(str(page_path), img)
+
+    fake_cells = [
+        Cell(job_id="j", page=1, row_index=r, col_index=c, value="12", confidence=0.95)
+        for r in range(4)
+        for c in range(4)
+    ]
+    flagged = find_blank_ink_cells(page_path, total_rows=4, total_cols=4, cells=fake_cells)
+    assert flagged == set()
+
+
+def test_second_pass_rechecks_date_spec_limits_and_symbols_without_overwriting(
+    session: Session,
+    tmp_path: Path,
+) -> None:
+    """Header Date, spec limits, and symbol text all get zoomed second reads; mismatches flag."""
+    from app.pipeline.gemini_reader import save_page_metadata
+
+    cleaned_page = _make_grid_image(tmp_path / "cleaned" / "page_1.png")
+    save_page_metadata(
+        cleaned_page,
+        metadata={"Date": "22/08/24"},
+        headers=["Item", "Parameter", "Spec Upper", "Spec Lower", "Sample 1"],
+    )
+
+    job = Job(
+        template_name="recheck_all",
+        source_file=str(cleaned_page),
+        cleaned_file=str(cleaned_page),
+        page_count=1,
+    )
+    session.add(job)
+    session.commit()
+    session.refresh(job)
+
+    c_date = Cell(job_id=job.id, page=1, row_index=-1, col_index=0, value="22/08/24", status=CellStatus.LOW_CONFIDENCE)
+    c_note = Cell(
+        job_id=job.id,
+        page=1,
+        row_index=0,
+        col_index=1,
+        value="Internal dimensions - 2.0°",
+        confidence=0.95,
+        status=CellStatus.OK,
+    )
+    c_spec_bad = Cell(
+        job_id=job.id,
+        page=1,
+        row_index=0,
+        col_index=2,
+        value="45.0°",
+        confidence=0.98,
+        status=CellStatus.OK,
+    )
+    c_spec_ok = Cell(
+        job_id=job.id,
+        page=1,
+        row_index=0,
+        col_index=3,
+        value="44.0°",
+        confidence=0.98,
+        status=CellStatus.OK,
+    )
+    c_dash = Cell(
+        job_id=job.id,
+        page=1,
+        row_index=0,
+        col_index=4,
+        value="-",
+        confidence=0.95,
+        status=CellStatus.OK,
+    )
+    session.add_all([c_date, c_note, c_spec_bad, c_spec_ok, c_dash])
+    session.commit()
+
+    mock_client = MagicMock(spec=GeminiClient)
+    mock_client.model = "gemini-3.5-flash-lite"
+    mock_client.generate_json.side_effect = [
+        {"value": "22/08/26", "raw_text": "22/08/26", "confidence": 0.90},
+        {"value": "Internal dimensions + 2.0°", "raw_text": "Internal dimensions + 2.0°", "confidence": 0.96},
+        {"value": "46.0°", "raw_text": "46.0°", "confidence": 0.99},
+        {"value": "44.0°", "raw_text": "44.0°", "confidence": 0.99},
+    ]
+
+    second_pass.recheck_flagged(
+        job,
+        gemini_client=mock_client,
+        session=session,
+        crops_root=tmp_path / "crops",
+        rules={},
+    )
+    # Bare "-" placeholder cell MUST NOT trigger a second-pass call!
+    assert mock_client.generate_json.call_count == 4
+
+    for c in (c_date, c_note, c_spec_bad, c_spec_ok, c_dash):
+        session.refresh(c)
+
+    assert c_date.value == "22/08/24"
+    assert c_date.second_pass_value == "22/08/26"
+    assert c_date.status == CellStatus.LOW_CONFIDENCE
+
+    assert c_note.value == "Internal dimensions - 2.0°"
+    assert c_note.second_pass_value == "Internal dimensions + 2.0°"
+    assert c_note.status == CellStatus.LOW_CONFIDENCE
+
+    assert c_spec_bad.value == "45.0°"
+    assert c_spec_bad.second_pass_value == "46.0°"
+    assert c_spec_bad.status == CellStatus.LOW_CONFIDENCE
+
+    assert c_spec_ok.value == "44.0°"
+    assert c_spec_ok.second_pass_value == "44.0°"
+    assert c_spec_ok.status == CellStatus.OK
+
+    assert c_dash.second_pass_value is None
+    assert c_dash.status == CellStatus.OK
+
+
+def test_crop_header_date_region_includes_writing_outside_right_box_border(tmp_path: Path) -> None:
+    """Digits written just outside the right border of the Date box must stay in the crop."""
+    width, height = 1400, 900
+    img = np.full((height, width, 3), 255, dtype=np.uint8)
+    # Header box stops at x=1310; draw "26" outside the right edge at x=1325..1370!
+    cv2.rectangle(img, (40, 40), (1310, 120), (0, 0, 0), 2)
+    cv2.line(img, (1180, 40), (1180, 120), (0, 0, 0), 2)
+    cv2.putText(img, "10/07/", (1195, 92), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+    cv2.putText(img, "26", (1325, 92), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+    # Simple table below
+    for y in range(220, 600, 60):
+        cv2.line(img, (40, y), (1310, y), (0, 0, 0), 2)
+    for x in range(40, 1320, 210):
+        cv2.line(img, (x, 220), (x, 580), (0, 0, 0), 2)
+
+    page_path = tmp_path / "date_outside.png"
+    assert cv2.imwrite(str(page_path), img)
+    out_crop = tmp_path / "date_crop.png"
+    second_pass.crop_header_date_region(page_path, total_rows=6, total_cols=6, output_path=out_crop, upscale=2.0)
+
+    crop = cv2.imread(str(out_crop), cv2.IMREAD_GRAYSCALE)
+    assert crop is not None and crop.size > 0
+    # Rightmost 20% of the zoomed crop must contain dark ink from "26" outside the box border!
+    right_strip = crop[:, int(crop.shape[1] * 0.72) :]
+    assert (right_strip < 100).sum() > 80
+
+
+def test_review_api_surfaces_header_date_with_strict_conflict_flag(tmp_path: Path) -> None:
+    """GET /api/jobs/{id}/review exposes Header: Date and flags mismatched Date reads."""
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    from app.config import get_settings
+    from app.database import init_db
+    from app.main import create_app
+    from app.models import JobStatus
+    from app.pipeline.gemini_reader import save_page_metadata
+
+    db_url = f"sqlite:///{(tmp_path / 'header_rev.db').as_posix()}"
+    settings = replace(
+        get_settings(),
+        database_url=db_url,
+        upload_dir=tmp_path / "uploads",
+        output_dir=tmp_path / "output",
+        rules_dir=tmp_path / "rules",
+    )
+    settings.upload_dir.mkdir(parents=True, exist_ok=True)
+    settings.output_dir.mkdir(parents=True, exist_ok=True)
+    settings.rules_dir.mkdir(parents=True, exist_ok=True)
+    engine = init_db(db_url)
+
+    cleaned_page = settings.upload_dir / "cleaned" / "job_hdr" / "page_1.png"
+    cleaned_page.parent.mkdir(parents=True, exist_ok=True)
+    _make_grid_image(cleaned_page)
+    save_page_metadata(cleaned_page, metadata={"Date": "10/07/21"}, headers=["Item", "Spec Upper"])
+
+    with Session(engine) as db:
+        db.add(
+            Job(
+                id="job_hdr",
+                template_name="hdr_test",
+                source_file=str(cleaned_page),
+                cleaned_file=str(cleaned_page),
+                status=JobStatus.NEEDS_REVIEW,
+                page_count=1,
+            )
+        )
+        db.flush()
+        db.add(
+            Cell(
+                job_id="job_hdr",
+                page=1,
+                row_index=-1,
+                col_index=0,
+                value="10/07/21",
+                second_pass_value="10/07/26",
+                status=CellStatus.LOW_CONFIDENCE,
+            )
+        )
+        db.commit()
+
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        resp = client.get("/api/jobs/job_hdr/review?flagged_only=true")
+        assert resp.status_code == 200
+        cells = resp.json()["cells"]
+        assert len(cells) == 1
+        assert cells[0]["column_name"] == "Header: Date"
+        assert cells[0]["reads_differ"] is True
+        assert cells[0]["crop_url"] is not None
 

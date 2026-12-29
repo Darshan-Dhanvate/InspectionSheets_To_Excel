@@ -116,10 +116,14 @@
     if (currentIndex >= flaggedCells.length) currentIndex = flaggedCells.length - 1;
 
     const cell = flaggedCells[currentIndex];
-    const colLabel = cell.column_name
-      ? `${cell.column_name} (Col ${cell.col_index})`
-      : `Col ${cell.col_index}`;
-    cellLocation.textContent = `Page ${cell.page} · Row ${cell.row_index} · ${colLabel}`;
+    if (cell.row_index < 0) {
+      cellLocation.textContent = `Page ${cell.page} · ${cell.column_name || "Header Field"}`;
+    } else {
+      const colLabel = cell.column_name
+        ? `${cell.column_name} (Col ${cell.col_index})`
+        : `Col ${cell.col_index}`;
+      cellLocation.textContent = `Page ${cell.page} · Row ${cell.row_index} · ${colLabel}`;
+    }
     cellStatusBadge.textContent = cell.status;
     cellStatusBadge.className = `badge status-${cell.status}`;
 

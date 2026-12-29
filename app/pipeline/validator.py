@@ -28,7 +28,7 @@ from sqlmodel import Session, select
 from app.config import PROJECT_ROOT
 from app.logging_config import get_stage_logger, log_pipeline_event
 from app.models import AuditLog, Cell, CellStatus, Job, new_uuid, utc_now
-from app.pipeline.gemini_reader import load_page_metadata
+from app.pipeline.gemini_reader import is_header_date_cell, load_page_metadata
 from app.pipeline.grid_utils import (
     build_merged_cell_spans,
     detect_spec_columns as _detect_spec_columns,
@@ -246,6 +246,8 @@ def compute_row_spec_bounds_map(
     """Map each sample `cell.id` to its sheet-printed `(lower, upper)` bounds when present."""
     by_page_row: dict[int, dict[int, dict[int, Cell]]] = {}
     for cell in cells:
+        if cell.row_index < 0:
+            continue
         by_page_row.setdefault(cell.page, {}).setdefault(cell.row_index, {})[cell.col_index] = cell
 
     fallback_headers: list[str] = []
@@ -377,6 +379,8 @@ def _run_validation(
     # Group cells by (page, row_index) for sheet-aware tolerance & outlier checks.
     by_page_row: dict[int, dict[int, dict[int, Cell]]] = {}
     for cell in cells:
+        if cell.row_index < 0:
+            continue
         by_page_row.setdefault(cell.page, {}).setdefault(cell.row_index, {})[cell.col_index] = cell
 
     fallback_headers: list[str] = []
@@ -443,6 +447,15 @@ def _run_validation(
     non_empty_confs: list[float] = []
 
     for cell in cells:
+        if is_header_date_cell(cell):
+            # Header Date must ALWAYS go to human review unless already reviewed.
+            new_status = CellStatus.OK if cell.reviewed else CellStatus.LOW_CONFIDENCE
+            counts[new_status.value] += 1
+            if cell.status != new_status:
+                cell.status = new_status
+                session.add(cell)
+            continue
+
         if cell.value is not None and cell.value.strip() and cell.confidence is not None:
             non_empty_confs.append(round(cell.confidence, 2))
 

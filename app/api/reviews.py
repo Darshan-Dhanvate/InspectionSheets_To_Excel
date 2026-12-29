@@ -13,9 +13,19 @@ from app.database import get_session
 from app.logging_config import log_pipeline_event
 from app.models import AuditLog, Cell, CellStatus, Job, JobStatus, utc_now
 from app.pipeline import excel_writer
-from app.pipeline.gemini_reader import extract_column_headers, load_page_metadata
-from app.pipeline.grid_utils import build_merged_cell_spans, values_match
-from app.pipeline.second_pass import FLAGGED_STATUSES, crop_cell_region, resolve_page_image_path
+from app.pipeline.gemini_reader import (
+    extract_column_headers,
+    is_header_date_cell,
+    load_page_metadata,
+)
+from app.pipeline.grid_utils import build_merged_cell_spans, values_match, values_match_strict
+from app.pipeline.second_pass import (
+    FLAGGED_STATUSES,
+    cell_has_checkable_symbol,
+    crop_cell_region,
+    crop_header_date_region,
+    resolve_page_image_path,
+)
 from app.pipeline.validator import (
     _index_column_rules,
     compute_row_spec_bounds_map,
@@ -57,15 +67,24 @@ def _ensure_cell_crop(
             return None
         total_rows, total_cols = page_dims.get(cell.page, (1, 1))
         try:
-            crop_cell_region(
-                page_path,
-                row_index=cell.row_index,
-                col_index=cell.col_index,
-                total_rows=total_rows,
-                total_cols=total_cols,
-                output_path=crop_path,
-                col_span=col_span,
-            )
+            if is_header_date_cell(cell):
+                crop_header_date_region(
+                    page_path,
+                    total_rows=total_rows,
+                    total_cols=total_cols,
+                    output_path=crop_path,
+                    upscale=2.5,
+                )
+            else:
+                crop_cell_region(
+                    page_path,
+                    row_index=cell.row_index,
+                    col_index=cell.col_index,
+                    total_rows=total_rows,
+                    total_cols=total_cols,
+                    output_path=crop_path,
+                    col_span=col_span,
+                )
         except Exception as exc:
             logger.warning(
                 f"Failed to generate crop for cell {cell.id}: {exc}",
@@ -78,6 +97,8 @@ def _ensure_cell_crop(
 def _compute_page_dims(cells: list[Cell]) -> dict[int, tuple[int, int]]:
     page_dims: dict[int, tuple[int, int]] = {}
     for cell in cells:
+        if cell.row_index < 0:
+            continue
         max_r, max_c = page_dims.get(cell.page, (0, 0))
         page_dims[cell.page] = (max(max_r, cell.row_index + 1), max(max_c, cell.col_index + 1))
     return page_dims
@@ -166,9 +187,12 @@ def _serialize_cell(
     col_span = (page_spans or {}).get(cell.page, {}).get((cell.row_index, cell.col_index))
     data.merged_span = bool(col_span is not None and col_span[1] > col_span[0])
 
-    headers = (page_headers or {}).get(cell.page, [])
-    if 0 <= cell.col_index < len(headers) and headers[cell.col_index]:
-        data.column_name = headers[cell.col_index]
+    if is_header_date_cell(cell):
+        data.column_name = "Header: Date"
+    else:
+        headers = (page_headers or {}).get(cell.page, [])
+        if 0 <= cell.col_index < len(headers) and headers[cell.col_index]:
+            data.column_name = headers[cell.col_index]
 
     data.limit_text = _format_limit_text(
         (col_rules or {}).get(cell.col_index),
@@ -177,7 +201,11 @@ def _serialize_cell(
 
     first = (cell.value or "").strip()
     second = (cell.second_pass_value or "").strip()
-    data.reads_differ = bool(first and second and not values_match(first, second))
+    use_strict = is_header_date_cell(cell) or cell_has_checkable_symbol(first) or cell_has_checkable_symbol(second)
+    if first and second:
+        data.reads_differ = not (values_match_strict(first, second) if use_strict else values_match(first, second))
+    else:
+        data.reads_differ = False
 
     if include_crop:
         data.crop_url = _ensure_cell_crop(job, cell, page_dims, settings, col_span=col_span)
