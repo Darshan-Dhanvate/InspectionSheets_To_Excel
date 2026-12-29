@@ -35,11 +35,21 @@
   function formatTimestamp(iso) {
     if (!iso) return "—";
     const date = new Date(iso);
-    return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+    if (Number.isNaN(date.getTime())) return iso;
+    return date.toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
   }
 
   function setFeedback(message, isError = false) {
     uploadMessage.textContent = message;
+    if (!message) {
+      uploadMessage.className = "feedback";
+      return;
+    }
     uploadMessage.className = isError ? "feedback error" : "feedback success";
   }
 
@@ -77,11 +87,23 @@
     return null;
   }
 
-  function createCell(text, className = "") {
+  function createTruncatedCell(text, title, className = "") {
     const td = document.createElement("td");
-    td.textContent = text;
     if (className) td.className = className;
+    const span = document.createElement("span");
+    span.className = "truncate";
+    span.textContent = text;
+    if (title) span.title = title;
+    td.appendChild(span);
     return td;
+  }
+
+  function createSeparator() {
+    const sep = document.createElement("span");
+    sep.className = "action-sep";
+    sep.setAttribute("aria-hidden", "true");
+    sep.textContent = "|";
+    return sep;
   }
 
   async function loadHealth() {
@@ -109,7 +131,7 @@
       const row = document.createElement("tr");
       const cell = document.createElement("td");
       cell.colSpan = 8;
-      cell.className = "muted";
+      cell.className = "muted empty-row";
       cell.textContent = "No jobs yet.";
       row.appendChild(cell);
       jobsBody.appendChild(row);
@@ -118,72 +140,86 @@
 
     for (const job of jobs) {
       const tr = document.createElement("tr");
-      const idTd = createCell(job.id.slice(0, 8), "mono");
-      idTd.title = job.id;
+
+      const idTd = createTruncatedCell(job.id.slice(0, 8), job.id, "col-id mono");
       tr.appendChild(idTd);
 
-      const srcTd = createCell(basename(job.source_file));
-      srcTd.title = job.source_file;
-      tr.appendChild(srcTd);
+      const srcName = basename(job.source_file);
+      tr.appendChild(createTruncatedCell(srcName, job.source_file || srcName, "col-source"));
 
-      tr.appendChild(createCell(job.template_name));
+      tr.appendChild(createTruncatedCell(job.template_name, job.template_name, "col-template"));
 
       const statusTd = document.createElement("td");
+      statusTd.className = "col-status";
       const badge = document.createElement("span");
       badge.className = `badge status-${job.status}`;
       badge.textContent = job.status;
+      badge.title = job.status;
       statusTd.appendChild(badge);
       tr.appendChild(statusTd);
 
-      tr.appendChild(createCell(String(job.page_count)));
+      const pagesTd = document.createElement("td");
+      pagesTd.className = "col-pages";
+      pagesTd.textContent = String(job.page_count);
+      tr.appendChild(pagesTd);
 
       const detailTd = document.createElement("td");
+      detailTd.className = "col-cleaned";
       if (job.error) {
         const errSpan = document.createElement("span");
-        errSpan.className = "error-text";
+        errSpan.className = "error-text truncate";
         errSpan.textContent = job.error;
+        errSpan.title = job.error;
         detailTd.appendChild(errSpan);
-        if (job.cleaned_file) {
-          const cleanedNote = document.createElement("div");
-          cleanedNote.className = "muted small-note";
-          cleanedNote.textContent = `Cleaned: ${basename(job.cleaned_file)}`;
-          detailTd.appendChild(cleanedNote);
-        }
       } else if (job.cleaned_file) {
-        detailTd.textContent = basename(job.cleaned_file);
-        detailTd.title = job.cleaned_file;
+        const cleanedSpan = document.createElement("span");
+        cleanedSpan.className = "truncate";
+        cleanedSpan.textContent = basename(job.cleaned_file);
+        cleanedSpan.title = job.cleaned_file;
+        detailTd.appendChild(cleanedSpan);
       } else {
-        detailTd.className = "muted";
+        detailTd.classList.add("muted");
         detailTd.textContent = "—";
       }
       tr.appendChild(detailTd);
 
-      tr.appendChild(createCell(formatTimestamp(job.created_at)));
+      const createdTd = document.createElement("td");
+      createdTd.className = "col-created";
+      createdTd.textContent = formatTimestamp(job.created_at);
+      if (job.created_at) {
+        const d = new Date(job.created_at);
+        createdTd.title = Number.isNaN(d.getTime()) ? job.created_at : d.toLocaleString();
+      }
+      tr.appendChild(createdTd);
 
       const actionsTd = document.createElement("td");
-      actionsTd.className = "actions";
+      actionsTd.className = "col-actions";
+      const actions = document.createElement("div");
+      actions.className = "actions";
+
+      const reviewLink = document.createElement("a");
+      reviewLink.href = `/review?job_id=${encodeURIComponent(job.id)}`;
       if (job.status === "needs_review") {
-        const reviewLink = document.createElement("a");
-        reviewLink.href = `/review?job_id=${encodeURIComponent(job.id)}`;
         reviewLink.className = "review-cta";
         reviewLink.textContent = "Review";
-        actionsTd.appendChild(reviewLink);
       } else {
-        const logLink = document.createElement("a");
-        logLink.href = `/review?job_id=${encodeURIComponent(job.id)}`;
-        logLink.textContent = "Details";
-        actionsTd.appendChild(logLink);
+        reviewLink.textContent = "Details";
       }
+      actions.appendChild(reviewLink);
+      actions.appendChild(createSeparator());
 
       const xlsxLink = document.createElement("a");
       xlsxLink.href = `/api/jobs/${encodeURIComponent(job.id)}/export.xlsx`;
-      xlsxLink.textContent = "Download Excel";
-      actionsTd.appendChild(xlsxLink);
+      xlsxLink.textContent = "Excel";
+      xlsxLink.title = "Download Excel workbook";
+      actions.appendChild(xlsxLink);
+      actions.appendChild(createSeparator());
 
       const sheetsBtn = document.createElement("button");
       sheetsBtn.type = "button";
       sheetsBtn.className = "link-btn";
-      sheetsBtn.textContent = "Export to Sheets";
+      sheetsBtn.textContent = "Sheets";
+      sheetsBtn.title = "Export to Google Sheets";
       sheetsBtn.addEventListener("click", async () => {
         sheetsBtn.disabled = true;
         try {
@@ -207,7 +243,8 @@
           sheetsBtn.disabled = false;
         }
       });
-      actionsTd.appendChild(sheetsBtn);
+      actions.appendChild(sheetsBtn);
+      actionsTd.appendChild(actions);
       tr.appendChild(actionsTd);
 
       jobsBody.appendChild(tr);
@@ -221,9 +258,7 @@
     try {
       const response = await fetch("/api/jobs?limit=50");
       const data = await response.json();
-      if (!response.ok) {
-        return;
-      }
+      if (!response.ok) return;
       renderJobs(data.items);
       lastRefresh.textContent = `updated ${new Date().toLocaleTimeString()}`;
     } catch {

@@ -39,6 +39,7 @@
   const nextBtn = document.getElementById("next-btn");
 
   const completedBanner = document.getElementById("completed-banner");
+  const completedTitle = document.getElementById("completed-title");
   const completedMessage = document.getElementById("completed-message");
   const downloadXlsxLink = document.getElementById("download-xlsx-link");
 
@@ -59,6 +60,10 @@
 
   function setFeedback(message, isError = false) {
     feedback.textContent = message;
+    if (!message) {
+      feedback.className = "feedback";
+      return;
+    }
     feedback.className = isError ? "feedback error" : "feedback success";
   }
 
@@ -206,13 +211,19 @@
     headerXlsxLink.href = xlsxUrl;
     downloadXlsxLink.href = xlsxUrl;
     sheetsResult.textContent = "";
-    if (data.job.status === "completed") {
+    sheetsResult.className = "feedback";
+    if (totalFlagged === 0) {
+      completedTitle.textContent = "No flagged cells to review";
       completedMessage.textContent =
-        totalFlagged === 0
-          ? "No flagged cells — review not needed. Job status is completed."
-          : "All flagged cells have been reviewed and job status is completed.";
+        data.job.status === "completed"
+          ? "All cells passed validation — review not needed. Job status is completed."
+          : `No flagged cells found. Current status: ${data.job.status}.`;
     } else {
-      completedMessage.textContent = `Current status: ${data.job.status}.`;
+      completedTitle.textContent = "All flagged cells reviewed";
+      completedMessage.textContent =
+        data.job.status === "completed"
+          ? "All flagged cells have been reviewed and job status is completed."
+          : `Current status: ${data.job.status}.`;
     }
 
     renderAuditLogs(data.audit_logs);

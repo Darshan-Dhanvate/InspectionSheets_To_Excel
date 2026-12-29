@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Review · inspection-to-excel</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v=3">
 </head>
 <body>
   <header class="site-header">
@@ -114,7 +114,7 @@
       </div>
 
       <div id="completed-banner" class="completed-banner hidden">
-        <h3>All flagged cells reviewed</h3>
+        <h3 id="completed-title">All flagged cells reviewed</h3>
         <p id="completed-message" class="muted">Job status is now <strong>completed</strong>.</p>
         <div class="actions">
           <a id="download-xlsx-link" href="#">Download Excel</a>
@@ -130,6 +130,6 @@
     </section>
   </main>
 
-  <script src="/static/review.js" defer></script>
+  <script src="/static/review.js?v=3" defer></script>
 </body>
 </html>
